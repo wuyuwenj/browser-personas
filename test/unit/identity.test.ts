@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { bestIdentifier, emailFromTokens, sessionValues } from "../../src/personas/identity.js";
+import { bestIdentifier, emailFromTokens, identityForOrigin, sessionValues } from "../../src/personas/identity.js";
 
 describe("the identifier someone typed", () => {
   it("prefers an email over a username", () => {
@@ -55,5 +55,36 @@ describe("flattening a captured session", () => {
       { "https://app.example": { local: { a: "local-value" }, session: { b: "session-value" } } },
     );
     expect(values.sort()).toEqual(["cookie-value", "local-value", "session-value"]);
+  });
+});
+
+describe("who a persona is on one of its websites", () => {
+  const jwt = (payload: Record<string, unknown>): string =>
+    ["eyJhbGciOiJIUzI1NiJ9", Buffer.from(JSON.stringify(payload)).toString("base64url"), "sig"].join(".");
+  const session = {
+    cookies: [
+      { name: "idToken", value: jwt({ email: "james@app.example" }), domain: ".app.example" },
+      { name: "idToken", value: jwt({ email: "agent@pm.example" }), domain: "pm.example" },
+      { name: "noDomain", value: jwt({ email: "nobody@nowhere.example" }) },
+    ],
+    storage: { "http://localhost:3009": { local: { auth: jwt({ email: "admin@stage.example" }) }, session: {} } },
+  };
+
+  it("reads only the session the browser would send to that host", () => {
+    expect(identityForOrigin("https://app.example", session)).toBe("james@app.example");
+    expect(identityForOrigin("https://pm.example", session)).toBe("agent@pm.example");
+  });
+
+  it("lets a parent-domain cookie name a subdomain, as a browser would", () => {
+    expect(identityForOrigin("https://admin.app.example", session)).toBe("james@app.example");
+  });
+
+  it("ignores the port, because cookies and web storage on localhost do", () => {
+    expect(identityForOrigin("http://localhost:3006", session)).toBe("admin@stage.example");
+  });
+
+  it("answers nothing rather than another website's user", () => {
+    expect(identityForOrigin("https://other.example", session)).toBeNull();
+    expect(identityForOrigin("not a url", session)).toBeNull();
   });
 });

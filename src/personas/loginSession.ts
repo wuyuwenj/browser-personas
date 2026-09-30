@@ -14,7 +14,7 @@ import {
 } from "./manifest.js";
 import { readJar, vaultKey, writeJar, type StoredCookie } from "./vault.js";
 import { captureStorage, restoreStorage } from "./storage.js";
-import { bestIdentifier, emailFromTokens, IDENTIFIER_SELECTORS, sessionValues } from "./identity.js";
+import { bestIdentifier, emailFromTokens, IDENTIFIER_SELECTORS, identityForOrigin, sessionValues } from "./identity.js";
 
 /**
  * One interactive login, driven by polling rather than by a keypress.
@@ -504,8 +504,12 @@ export class LoginSession {
       // With no probe configured, where the login actually landed is the best one there is.
       // An OAuth login shows the app no password and no form — but it does leave an ID
       // token in the session it just created, and that token names the user.
+      // The app's own session is asked first: a persona with several accounts holds a token
+      // for each, and a whole-jar scan would name this site after another one's user.
       const identity =
-        bestIdentifier(this.#identifiers) ?? emailFromTokens(sessionValues(cookies, storage));
+        bestIdentifier(this.#identifiers) ??
+        identityForOrigin(appOrigin, { cookies, storage }) ??
+        emailFromTokens(sessionValues(cookies, storage));
 
       const current = existing ? findAccount(existing, appOrigin) : undefined;
       // Only a page on the app's own origin can be its probe, and only its path: a query

@@ -1,13 +1,17 @@
 import { existsSync, readdirSync, statSync } from "node:fs";
 import {
   allowedOrigins,
+  findAccount,
   jarPath,
   loadManifest,
   manifestPath,
+  saveManifest,
+  upsertAccount,
   type PersonaManifest,
 } from "../personas/manifest.js";
+import { identityForOrigin } from "../personas/identity.js";
 import { hasPolicy } from "../personas/policy.js";
-import { readJar, vaultKey, writeJar, type StoredCookie } from "../personas/vault.js";
+import { readJar, vaultKey, writeJar, type Jar, type StoredCookie } from "../personas/vault.js";
 import { captureStorage, restoreStorage } from "../personas/storage.js";
 import type { OwnerId } from "./ownership.js";
 
@@ -189,6 +193,7 @@ export class PersonaManager {
     // than being marked as already loaded.
     ctx.jarMtime = jarMtime(this.#personasDir, name);
     const jar = readJar(jarPath(this.#personasDir, name), this.#vaultKey());
+    this.fillIdentities(name, jar);
     if (jar.cookies.length > 0) {
       const params: Record<string, unknown> = { cookies: jar.cookies };
       if (ctx.browserContextId) params["browserContextId"] = ctx.browserContextId;
@@ -249,8 +254,35 @@ export class PersonaManager {
     if (cookies.length === 0 && Object.keys(storage).length === 0) return 0;
     writeJar(jarPath(this.#personasDir, name), this.#vaultKey(), { version: 2, cookies, storage });
     ctx.jarMtime = jarMtime(this.#personasDir, name);
+    this.fillIdentities(name, { version: 2, cookies, storage });
     ctx.dirty = false;
     return cookies.length;
+  }
+
+  /**
+   * Name the account on every website the jar holds a session for, when nobody has yet.
+   *
+   * The login flow learns who signed in, but a login is not the only way a session gets
+   * into a jar: an agent signs in inside its own tab, a jar is copied from a sibling
+   * persona, a hand edit drops the field. Those all left the console showing an origin
+   * with no name under it. The token in the jar names the user regardless of how it got
+   * there, so this runs whenever a jar is read or written. A name someone typed is never
+   * replaced; only an empty one is filled.
+   */
+  fillIdentities(name: string, jar: Jar): void {
+    const manifest = loadManifest(this.#personasDir, name);
+    if (!manifest?.accounts?.length) return;
+    let next = manifest;
+    for (const account of manifest.accounts) {
+      if (account.username) continue;
+      const identity = identityForOrigin(account.origin, jar);
+      if (!identity) continue;
+      const current = findAccount(next, account.origin);
+      next = upsertAccount(next, { ...(current ?? { origin: account.origin }), username: identity });
+    }
+    if (next === manifest) return;
+    saveManifest(this.#personasDir, next);
+    this.refresh(name);
   }
 
   /**

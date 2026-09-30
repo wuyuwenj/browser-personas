@@ -99,3 +99,44 @@ export function sessionValues(
   }
   return out;
 }
+
+/** A cookie's host-match, the way a browser decides whether to send it to `host`. */
+function cookieReaches(cookie: Record<string, unknown>, host: string): boolean {
+  const domain = typeof cookie["domain"] === "string" ? cookie["domain"].replace(/^\./, "").toLowerCase() : "";
+  if (!domain) return false;
+  return host === domain || host.endsWith(`.${domain}`);
+}
+
+/**
+ * Who a persona is on ONE of its websites, read from the session it holds there.
+ *
+ * A persona with several accounts holds several ID tokens, and a scan over the whole jar
+ * would label doorvest.com with whatever RentVine's token says. So only the cookies the
+ * browser would send to this origin's host, and the web storage captured on this origin,
+ * are consulted. Ports are ignored on purpose: cookies have none.
+ */
+export function identityForOrigin(
+  origin: string,
+  session: {
+    cookies: Record<string, unknown>[];
+    storage: Record<string, { local: Record<string, string>; session: Record<string, string> }>;
+  },
+): string | null {
+  let host: string;
+  try {
+    host = new URL(origin).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+  const cookies = session.cookies.filter((cookie) => cookieReaches(cookie, host));
+  const storage = Object.fromEntries(
+    Object.entries(session.storage).filter(([key]) => {
+      try {
+        return new URL(key).hostname.toLowerCase() === host;
+      } catch {
+        return false;
+      }
+    }),
+  );
+  return emailFromTokens(sessionValues(cookies, storage));
+}
