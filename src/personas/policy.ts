@@ -1,4 +1,4 @@
-import { allowedOrigins, normalizeOrigin, type PersonaManifest, type ReadOnlyLevel } from "./manifest.js";
+import { allowedOrigins, normalizeOrigin, originAllowed, type PersonaManifest, type ReadOnlyLevel } from "./manifest.js";
 
 /**
  * What a persona may reach, and what it may do when it gets there. Pure, so the rules can
@@ -39,7 +39,7 @@ export function checkOrigin(manifest: PersonaManifest | null, url: string): Poli
     return { allowed: true };
   }
 
-  if (allowed.includes(normalizeOrigin(origin))) return { allowed: true };
+  if (originAllowed(allowed, origin)) return { allowed: true };
   return {
     allowed: false,
     reason:

@@ -13,6 +13,7 @@ import {
 } from "../personas/manifest.js";
 import { deleteSecret, hasSecret, writeSecret } from "../personas/secrets.js";
 import type { LoginState } from "../personas/loginSession.js";
+import type { VerifyResult } from "../proxy/server.js";
 import type { DaemonStatus } from "../proxy/status.js";
 
 /**
@@ -42,7 +43,7 @@ export type ApiDeps = {
   autofillLogin: (persona: string) => Promise<boolean>;
   /** Stop the watcher saving this login by itself. */
   holdLogin: (persona: string) => boolean;
-  verifyPersona: (persona: string) => Promise<{ status: number | null; url: string | null; signedIn: boolean }>;
+  verifyPersona: (persona: string) => Promise<VerifyResult>;
   usePersona: (
     owner: string,
     persona: string,

@@ -8,14 +8,19 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import {
   addPersona,
+  clonePersona,
   listPersonas,
   manifestFromArgs,
   notePersona,
   removePersona,
+  requestLogin,
   text,
+  updatePersona,
   verifyPersona,
   type RegistryDeps,
 } from "./registryTools.js";
+import type { LoginState } from "../personas/loginSession.js";
+import type { VerifyResult } from "../proxy/server.js";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DaemonStatus } from "../proxy/status.js";
@@ -45,8 +50,9 @@ const REGISTRY_TOOLS = [
   {
     name: "verify_persona",
     description:
-      "Check whether a persona is still signed in, by fetching its probe page through its own " +
-      "cookies. Use it when a page unexpectedly shows a login screen.",
+      "Check whether a persona is still signed in: the daemon opens its probe page in the " +
+      "persona's own browser context and reports where the tab landed and what the app " +
+      "answered. Use it when a page unexpectedly shows a login screen, or after a login.",
     inputSchema: {
       type: "object",
       properties: { name: { type: "string", description: "Persona name" } },
@@ -72,8 +78,9 @@ const REGISTRY_TOOLS = [
   {
     name: "add_persona",
     description:
-      "Register a new persona. This creates its definition only — it has no login until " +
-      "someone signs it in from the console or with `browser-personas login NAME --url URL`.",
+      "Register a new persona. It is usable at once, no restart needed, but has no login " +
+      "until a human signs it in (request_login) or an existing identity is copied onto it " +
+      "(clone_persona).",
     inputSchema: {
       type: "object",
       properties: {
@@ -95,6 +102,60 @@ const REGISTRY_TOOLS = [
     inputSchema: {
       type: "object",
       properties: { name: { type: "string" } },
+      required: ["name"],
+    },
+  },
+  {
+    name: "update_persona",
+    description:
+      "Change a persona in place; every change is live for the next tab, no restart. Widen or " +
+      "narrow what it may reach (add_origin / remove_origin — `http://localhost:*` means any " +
+      "port on localhost), or set the probe path or username of one of its websites.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string" },
+        add_origin: { type: "string", description: "An origin to allow, e.g. http://localhost:3010 or http://localhost:*" },
+        remove_origin: { type: "string" },
+        origin: { type: "string", description: "Which of its websites probe/username apply to (default: the first)" },
+        probe: { type: "string", description: "Path that answers 200 only when signed in, e.g. /admin; empty string clears it" },
+        username: { type: "string", description: "Who the account is; empty string clears it" },
+        description: { type: "string" },
+        env: { type: "string" },
+      },
+      required: ["name"],
+    },
+  },
+  {
+    name: "clone_persona",
+    description:
+      "Make a new persona that is the SAME signed-in identity under a new name and origin, " +
+      "copying the saved login so no one has to sign in again. For the same app on another " +
+      "port or host (a worktree's dev server), prefer this over add_persona.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        from: { type: "string", description: "Persona to copy" },
+        name: { type: "string", description: "Name of the copy" },
+        origin: { type: "string", description: "The origin the copy may reach, e.g. http://localhost:3006" },
+        description: { type: "string" },
+        env: { type: "string" },
+      },
+      required: ["from", "name", "origin"],
+    },
+  },
+  {
+    name: "request_login",
+    description:
+      "Ask the person at this machine to sign a persona in: a visible Chrome window opens on the " +
+      "persona's website, the session is saved as soon as the app accepts it, and the reply " +
+      "carries the console link for them to watch or finish by hand. Call verify_persona afterwards.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string" },
+        origin: { type: "string", description: "Which of its websites to sign in to (default: the first)" },
+      },
       required: ["name"],
     },
   },
@@ -142,7 +203,7 @@ async function daemonFetch(
 }
 
 /**
- * The registry: six tools and one prompt, nothing else.
+ * The registry: nine tools and one prompt, nothing else.
  *
  * It used to re-export chrome-devtools-mcp's whole toolset as well, so one entry could
  * carry everything. That doubled the schema every agent loads on every session and tied
@@ -159,21 +220,34 @@ export async function startRegistry(options: RegistryOptions): Promise<void> {
       if (!res?.ok) return null;
       return (await res.json()) as DaemonStatus;
     },
-    // The daemon probes from inside the persona's own browser context, which is the only
+    // The daemon checks from inside the persona's own browser context, which is the only
     // place the persona's cookies exist. This server has no browser of its own.
-    probe: async (_url, persona) => {
+    verify: async (persona) => {
       const res = await daemonFetch(options, `/api/personas/${encodeURIComponent(persona)}/verify`, {
         method: "POST",
         body: {},
       });
       if (!res?.ok) return null;
-      const json = (await res.json()) as { status?: number | null };
-      return typeof json.status === "number" ? json.status : null;
+      return (await res.json()) as VerifyResult;
+    },
+    startLogin: async (persona, origin) => {
+      const res = await daemonFetch(options, `/api/personas/${encodeURIComponent(persona)}/login`, {
+        method: "POST",
+        body: origin ? { origin } : {},
+      });
+      if (!res) return null;
+      const json = (await res.json()) as LoginState & { error?: string };
+      if (!res.ok) throw new Error(json.error ?? `Could not start a login (${res.status}).`);
+      return json;
+    },
+    consoleUrl: () => {
+      const token = consoleToken(options.configDir);
+      return token ? `${options.daemonUrl.replace(/\/$/, "")}/?t=${token}` : null;
     },
   };
 
   const server = new Server(
-    { name: "browser-personas", version: "0.9.0" },
+    { name: "browser-personas", version: "0.11.0" },
     { capabilities: { tools: {}, prompts: {} } },
   );
 
@@ -233,6 +307,29 @@ export async function startRegistry(options: RegistryOptions): Promise<void> {
         return addPersona(deps, manifestFromArgs(args));
       case "remove_persona":
         return removePersona(deps, String(args["name"] ?? ""));
+      case "update_persona": {
+        const str = (key: string) => (typeof args[key] === "string" ? (args[key] as string) : undefined);
+        return updatePersona(deps, {
+          name: String(args["name"] ?? ""),
+          origin: str("origin"),
+          add_origin: str("add_origin"),
+          remove_origin: str("remove_origin"),
+          probe: str("probe"),
+          username: str("username"),
+          description: str("description"),
+          env: str("env"),
+        });
+      }
+      case "clone_persona":
+        return clonePersona(deps, {
+          from: String(args["from"] ?? ""),
+          name: String(args["name"] ?? ""),
+          origin: String(args["origin"] ?? ""),
+          description: typeof args["description"] === "string" ? args["description"] : undefined,
+          env: typeof args["env"] === "string" ? args["env"] : undefined,
+        });
+      case "request_login":
+        return requestLogin(deps, String(args["name"] ?? ""), typeof args["origin"] === "string" ? args["origin"] : undefined);
       default:
         return text(`Unknown tool: ${request.params.name}`, true);
     }

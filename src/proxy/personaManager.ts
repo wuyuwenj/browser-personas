@@ -10,6 +10,7 @@ import {
   type PersonaManifest,
 } from "../personas/manifest.js";
 import { identityForOrigin } from "../personas/identity.js";
+import { mergeCookies } from "../personas/cookies.js";
 import { hasPolicy } from "../personas/policy.js";
 import { readJar, vaultKey, writeJar, type Jar, type StoredCookie } from "../personas/vault.js";
 import { captureStorage, restoreStorage } from "../personas/storage.js";
@@ -195,9 +196,14 @@ export class PersonaManager {
     const jar = readJar(jarPath(this.#personasDir, name), this.#vaultKey());
     this.fillIdentities(name, jar);
     if (jar.cookies.length > 0) {
-      const params: Record<string, unknown> = { cookies: jar.cookies };
-      if (ctx.browserContextId) params["browserContextId"] = ctx.browserContextId;
-      await this.#upstream.call("Storage.setCookies", params);
+      const scope: Record<string, unknown> = {};
+      if (ctx.browserContextId) scope["browserContextId"] = ctx.browserContextId;
+      // Replace, site by site, rather than add: a stale same-name cookie left in the
+      // context would otherwise be sent beside the jar's and could win (see cookies.ts).
+      const current = await this.#upstream.call("Storage.getCookies", scope).catch(() => ({}) as Record<string, unknown>);
+      const live = Array.isArray(current["cookies"]) ? (current["cookies"] as StoredCookie[]) : [];
+      await this.#upstream.call("Storage.clearCookies", scope);
+      await this.#upstream.call("Storage.setCookies", { ...scope, cookies: mergeCookies(live, jar.cookies) });
     }
     if (Object.keys(jar.storage).length > 0) {
       await restoreStorage(

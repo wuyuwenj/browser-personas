@@ -5,7 +5,7 @@ import { DOORVEST, startPersonaHarness, type PersonaHarness } from "./personaHar
 import { readNotes } from "../../src/personas/manifest.js";
 
 /**
- * The registry as an agent meets it: five tools beside an untouched chrome-devtools-mcp.
+ * The registry as an agent meets it: nine tools beside an untouched chrome-devtools-mcp.
  * It has no browser of its own; everything it says comes from the daemon.
  */
 describe("the persona registry, through MCP", () => {
@@ -30,11 +30,11 @@ describe("the persona registry, through MCP", () => {
     return browser;
   };
 
-  it("offers exactly the six persona tools and nothing of upstream's", async () => {
+  it("offers exactly the nine persona tools and nothing of upstream's", async () => {
     harness = await startPersonaHarness([{ name: "katy", env: "staging", accounts: [{ origin: DOORVEST }] }]);
     const tools = (await (await registry()).request("tools/list", {})) as { tools: { name: string }[] };
     const names = tools.tools.map((t) => t.name).sort();
-    expect(names).toEqual(["add_persona", "list_personas", "note_persona", "remove_persona", "use_persona", "verify_persona"]);
+    expect(names).toEqual(["add_persona", "clone_persona", "list_personas", "note_persona", "remove_persona", "request_login", "update_persona", "use_persona", "verify_persona"]);
   }, 90_000);
 
   it("describes each persona, its scope, and who is holding it", async () => {

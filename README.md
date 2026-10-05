@@ -194,10 +194,13 @@ entry locked to one identity, for a session that should never be anything else.
 |---|---|
 | `use_persona` | browse as this identity from now on; says who else holds it |
 | `list_personas` | who each identity is, what it may reach, who is holding it, and any notes |
-| `verify_persona` | "am I still signed in?" — fetches the probe page through that persona's cookies |
+| `verify_persona` | "am I still signed in?" — opens the probe page in that persona's context and says where the tab landed and what the app answered |
 | `note_persona` | leave a note for whoever uses it next; `ttl_hours` for anything about data state |
-| `add_persona` | register a new identity (it still needs a `login` run to get a session) |
+| `add_persona` | register a new identity, usable at once (no restart); it still needs a login |
 | `remove_persona` | delete one and shred its jar; refused while an agent holds it |
+| `update_persona` | change scope (`add_origin` / `remove_origin`, `http://localhost:*` = any port), probe path or username; live for the next tab |
+| `clone_persona` | the same signed-in identity under a new name and origin, login copied — for the same app on another port |
+| `request_login` | open a sign-in window on this machine for a human; the session saves itself; reply carries the console link |
 
 There is also a `/personas` prompt that just prints the list. Browsing itself stays with
 chrome-devtools-mcp, untouched: the registry never re-exports its tools, so nobody pays

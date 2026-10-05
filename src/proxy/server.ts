@@ -13,7 +13,7 @@ import { checkConsoleRequest, loadOrCreateToken } from "../dashboard/guards.js";
 import { handleApi } from "../dashboard/api.js";
 import { LoginSession, type LoginState } from "../personas/loginSession.js";
 import { readSecret } from "../personas/secrets.js";
-import { findAccount, loadManifest } from "../personas/manifest.js";
+import { findAccount, loadManifest, normalizeOrigin } from "../personas/manifest.js";
 import { vaultKey } from "../personas/vault.js";
 import type { DaemonStatus } from "./status.js";
 import {
@@ -59,6 +59,16 @@ type Inflight = {
   clientId: number;
   method: string;
   params: Record<string, unknown>;
+};
+
+/** What "is this persona signed in?" came back with, and why. Cookie values never appear. */
+export type VerifyResult = {
+  status: number | null;
+  url: string | null;
+  /** Where the probe tab actually ended up, which is the first thing to read when it failed. */
+  landedAt: string | null;
+  signedIn: boolean;
+  reason: string | null;
 };
 
 export class BrowserPersonasDaemon {
@@ -196,12 +206,17 @@ export class BrowserPersonasDaemon {
    * persona's own browser context — the only place its cookies exist. Opens a tab on the
    * probe URL, reads where it landed and what it returned, closes the tab.
    */
-  async verifyPersona(persona: string): Promise<{ status: number | null; url: string | null; signedIn: boolean }> {
+  async verifyPersona(persona: string): Promise<VerifyResult> {
     const manifest = loadManifest(this.#personasDir, persona);
     const account = (manifest?.accounts ?? []).find((a) => a.probe);
-    if (!account?.probe) return { status: null, url: null, signedIn: false };
+    if (!account?.probe) return { status: null, url: null, landedAt: null, signedIn: false, reason: "no probe path" };
     const url = new URL(account.probe, account.origin).toString();
     const ctx = await this.#personas.ensure(persona).catch(() => undefined);
+    const within = <T>(ms: number, work: Promise<T>): Promise<T> =>
+      new Promise<T>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`timed out after ${ms / 1000}s`)), ms);
+        work.then(resolve, reject).finally(() => clearTimeout(timer));
+      });
 
     // The tab opens ON the probe URL, not on about:blank. A fetch from a blank page to the
     // app is cross-origin and CORS refuses it — which reads as "the probe failed" when the
@@ -212,7 +227,7 @@ export class BrowserPersonasDaemon {
       ...(ctx?.browserContextId ? { browserContextId: ctx.browserContextId } : {}),
     });
     const targetId = typeof created["targetId"] === "string" ? (created["targetId"] as string) : null;
-    if (!targetId) return { status: null, url, signedIn: false };
+    if (!targetId) return { status: null, url, landedAt: null, signedIn: false, reason: "could not open a tab" };
     // The proxy's own tab, never an agent's: claim it under a synthetic owner so no
     // client's list_pages ever shows it, then remove it.
     this.registry.connectOwner("__verify", persona, this.#now());
@@ -220,27 +235,61 @@ export class BrowserPersonasDaemon {
     try {
       const attached = await this.#callUpstream("Target.attachToTarget", { targetId, flatten: true });
       const sessionId = typeof attached["sessionId"] === "string" ? (attached["sessionId"] as string) : null;
-      if (!sessionId) return { status: null, url, signedIn: false };
-      // Let the navigation (and any redirect to a login page) land first.
-      await this.#callUpstream(
-        "Runtime.evaluate",
-        { expression: "new Promise(r => (document.readyState === 'complete' ? r() : addEventListener('load', r, { once: true })))", awaitPromise: true },
-        sessionId,
+      if (!sessionId) return { status: null, url, landedAt: null, signedIn: false, reason: "could not attach to the tab" };
+      // Let the navigation (and any redirect to a login page) land first. A signed-out app
+      // often bounces through its identity provider with a script, not an HTTP redirect,
+      // so the page is given a moment to settle after `load` before it is read.
+      await within(
+        15_000,
+        this.#callUpstream(
+          "Runtime.evaluate",
+          {
+            expression:
+              "new Promise(r => { const done = () => setTimeout(r, 750); " +
+              "document.readyState === 'complete' ? done() : addEventListener('load', done, { once: true }); })",
+            awaitPromise: true,
+          },
+          sessionId,
+        ),
       ).catch(() => undefined);
-      const result = await this.#callUpstream(
-        "Runtime.evaluate",
-        {
-          expression: `(location.pathname.startsWith("/login") ? Promise.resolve(401) :
-            fetch(location.href, { credentials: "include", redirect: "follow" })
-              .then(r => (new URL(r.url).pathname.startsWith("/login") ? 401 : r.status)).catch(() => -1))`,
-          awaitPromise: true,
-          returnByValue: true,
-        },
-        sessionId,
+      // Where the tab ended up decides first: on another origin — the identity provider —
+      // the persona is signed out, whatever that page returns. On the app's own origin the
+      // probe is fetched again from there, same-origin, and the app's answer is the verdict.
+      const result = await within(
+        15_000,
+        this.#callUpstream(
+          "Runtime.evaluate",
+          {
+            expression: `(async () => {
+              const landedAt = location.href;
+              if (location.origin !== ${JSON.stringify(account.origin)}) return { landedAt, status: null };
+              if (location.pathname.startsWith("/login")) return { landedAt, status: 401 };
+              try {
+                const r = await fetch(${JSON.stringify(url)}, { credentials: "include", redirect: "follow" });
+                const bounced = new URL(r.url).origin !== location.origin || new URL(r.url).pathname.startsWith("/login");
+                return { landedAt, status: bounced ? 401 : r.status };
+              } catch (e) { return { landedAt, status: null, error: String(e) }; }
+            })()`,
+            awaitPromise: true,
+            returnByValue: true,
+          },
+          sessionId,
+        ),
       );
-      const value = (result["result"] as { value?: unknown } | undefined)?.value;
-      const status = typeof value === "number" && value > 0 ? value : null;
-      return { status, url, signedIn: status !== null && status >= 200 && status < 300 };
+      const value = (result["result"] as { value?: { landedAt?: string; status?: number | null; error?: string } } | undefined)?.value;
+      const landedAt = typeof value?.landedAt === "string" ? value.landedAt : null;
+      const status = typeof value?.status === "number" ? value.status : null;
+      const signedIn = status !== null && status >= 200 && status < 300;
+      const reason = signedIn
+        ? null
+        : landedAt && normalizeOrigin(landedAt) !== normalizeOrigin(account.origin)
+          ? `the tab was sent to ${normalizeOrigin(landedAt)}`
+          : status !== null
+            ? `the app answered ${status}`
+            : (value?.error ?? "the probe could not be read");
+      return { status, url, landedAt, signedIn, reason };
+    } catch (err) {
+      return { status: null, url, landedAt: null, signedIn: false, reason: err instanceof Error ? err.message : String(err) };
     } finally {
       await this.#callUpstream("Target.closeTarget", { targetId }).catch(() => undefined);
       this.registry.removeTarget(targetId);

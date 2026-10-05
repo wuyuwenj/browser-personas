@@ -97,6 +97,33 @@ describe("a login saved while the daemon is running", () => {
     }
   }, 120_000);
 
+  it("replaces a stale cookie of the same name instead of sending both", async () => {
+    // demopm6, 10/5: the daemon's context held the signed-out session cookie; the jar held
+    // the signed-in one under a different spelling. Added side by side, the browser sent
+    // both, the server read the stale one, and the fresh login read as rejected until the
+    // browser was relaunched. Here the spellings differ by path, which the browser orders
+    // the same way: the more specific, stale one first.
+    harness = await startPersonaHarness([{ name: "katy", env: "staging", accounts: [{ origin: origin() }] }]);
+    const browser = await puppeteer.connect({ browserWSEndpoint: harness.wsUrl("agent", "katy") });
+    try {
+      const page = await browser.newPage();
+      await page.goto(`${origin()}/app/`);
+      await page.evaluate(() => {
+        document.cookie = "session=stale; path=/app";
+      });
+
+      saveLoginOutsideDaemon("fresh");
+
+      const next = await browser.newPage();
+      await next.goto(`${origin()}/app/`);
+      const sent = await next.evaluate(() => document.cookie);
+      expect(sent, "the stale cookie is still sent beside the fresh one").not.toContain("stale");
+      expect(sent).toContain("session=fresh");
+    } finally {
+      await browser.disconnect();
+    }
+  }, 120_000);
+
   it("is not overwritten by the daemon saving its stale session on disconnect", async () => {
     harness = await startPersonaHarness([{ name: "katy", env: "staging", accounts: [{ origin: origin() }] }]);
     const browser = await puppeteer.connect({ browserWSEndpoint: harness.wsUrl("agent", "katy") });

@@ -164,6 +164,36 @@ export function removeAccount(manifest: PersonaManifest, origin: string): Person
   };
 }
 
+/**
+ * Whether `origin` is inside an allowlist.
+ *
+ * An entry is an exact origin, or `http://localhost:*` — any port on that host. Every
+ * worktree runs the same app on its own port, and a persona pinned to :3009 that cannot
+ * be used on :3010 is never what anyone meant; the browser already sends localhost
+ * cookies to every port. Only a literal `:*` opens that door, and only on the host it
+ * names, so a staging persona still cannot wander onto production.
+ */
+export function originAllowed(allowed: string[], origin: string): boolean {
+  const wanted = normalizeOrigin(origin);
+  if (allowed.includes(wanted)) return true;
+  let host: string;
+  let protocol: string;
+  try {
+    ({ hostname: host, protocol } = new URL(wanted));
+  } catch {
+    return false;
+  }
+  return allowed.some((entry) => {
+    if (!entry.endsWith(":*")) return false;
+    try {
+      const pattern = new URL(entry.slice(0, -2));
+      return pattern.protocol === protocol && pattern.hostname === host;
+    } catch {
+      return false;
+    }
+  });
+}
+
 export function normalizeOrigin(value: string): string {
   try {
     return new URL(value).origin;
