@@ -195,11 +195,19 @@ async function main(): Promise<number> {
         headless: flags["headed"] ? false : flags["headless"] ? true : readSettings(configDir(dir)).headless,
         ownership:
           typeof flags["max-tabs"] === "string" ? { maxTabsPerOwner: Number(flags["max-tabs"]) } : undefined,
+        log: (line) => console.error(`browser-personas: ${line}`),
+        // Without a browser the daemon serves nobody, and a port that answers nothing looks
+        // like a hang from every agent. Exit instead, so the lock is released and the next
+        // `start` can bring a working one up.
+        onChromeLost: (error) => {
+          console.error(`browser-personas: Chrome is gone and could not be relaunched (${error.message}); exiting`);
+          void shutdown(1);
+        },
       });
-      const shutdown = async (): Promise<void> => {
+      const shutdown = async (code = 0): Promise<void> => {
         await daemon.stop();
         lock.release();
-        process.exit(0);
+        process.exit(code);
       };
       process.on("SIGINT", () => void shutdown());
       process.on("SIGTERM", () => void shutdown());

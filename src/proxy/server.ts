@@ -39,6 +39,15 @@ export type DaemonOptions = {
   /** Injected in tests so reaping can be driven without waiting on wall-clock time. */
   now?: () => number;
   sweepIntervalMs?: number;
+  /** Operational notes: Chrome going away, the relaunch that follows. Silent by default. */
+  log?: (line: string) => void;
+  /**
+   * Chrome exited on its own and every relaunch failed. The daemon is still listening but
+   * can serve nobody; the caller decides whether to exit. Left out, it just stays up.
+   */
+  onChromeLost?: (error: Error) => void;
+  /** Pauses between relaunch attempts, overridable so a test need not wait. */
+  relaunchDelaysMs?: number[];
 };
 
 type ClientConn = {
@@ -81,7 +90,7 @@ export class BrowserPersonasDaemon {
   #clients = new Map<string, ClientConn>();
   #inflight = new Map<number, Inflight>();
   /** Proxy-originated calls (discovery, unblocking) that no client should ever see. */
-  #internal = new Map<number, (result: Record<string, unknown>) => void>();
+  #internal = new Map<number, { ok: (result: Record<string, unknown>) => void; fail: (error: Error) => void }>();
   #nextUpstreamId = 1;
   /**
    * Only one `Target.createTarget` is ever in flight across all owners.
@@ -100,6 +109,7 @@ export class BrowserPersonasDaemon {
   #personasDir!: string;
   #configDir!: string;
   #started = false;
+  #stopping = false;
   #personas: PersonaManager;
   #consoleToken: string;
   #logins = new Map<string, LoginSession>();
@@ -125,7 +135,18 @@ export class BrowserPersonasDaemon {
       { call: (method, params, sessionId) => this.#callUpstream(method, params ?? {}, sessionId) },
     );
     this.#consoleToken = loadOrCreateToken(join(this.#configDir, "run", "console.token"));
-    this.#http = createServer((req, res) => void this.#onHttp(req, res));
+    // A handler that rejects must answer the request, never the process: Node exits on an
+    // unhandled rejection, and `/json/version` rejects whenever Chrome is not there.
+    this.#http = createServer((req, res) => {
+      this.#onHttp(req, res).catch((err: unknown) => {
+        if (res.headersSent) {
+          res.destroy();
+          return;
+        }
+        res.writeHead(502, { "content-type": "application/json; charset=UTF-8" });
+        res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+      });
+    });
     this.#wss = new WebSocketServer({ noServer: true });
     this.#http.on("upgrade", (req, socket, head) => {
       this.#wss.handleUpgrade(req, socket as never, head, (ws) => this.#onClient(ws, req));
@@ -134,6 +155,11 @@ export class BrowserPersonasDaemon {
 
   get personas(): PersonaManager {
     return this.#personas;
+  }
+
+  /** The running Chrome's pid, or null between browsers. */
+  get chromePid(): number | null {
+    return this.#chrome?.process.pid ?? null;
   }
 
   #headless = true;
@@ -155,7 +181,7 @@ export class BrowserPersonasDaemon {
     // Only the CURRENT browser going away means anything; the one replaced by a relaunch
     // closing a moment later must not tear down the connections made to its successor.
     chrome.transport.on("close", () => {
-      if (this.#chrome === chrome) this.#onChromeGone();
+      if (this.#chrome === chrome) void this.#onChromeExited();
     });
 
     // The proxy keeps its own view of every target, independent of what any client asks
@@ -182,20 +208,62 @@ export class BrowserPersonasDaemon {
     const disconnected = [...new Set([...this.#clients.values()].map((c) => c.ownerId))];
     await this.#personas.persistAll().catch(() => undefined);
 
-    const old = this.#chrome;
-    this.#onChromeGone();
-    this.#intercepted.clear();
-    this.#inflight.clear();
-    this.#internal.clear();
-    this.registry.resetTargets();
-    this.#personas.resetContexts();
-
+    const old = this.#dropBrowser();
     this.#headless = headless;
-    this.#chrome = null;
     old?.kill();
     await Promise.race([old?.exited() ?? Promise.resolve(), new Promise((r) => setTimeout(r, 5_000))]);
     await this.#launchBrowser();
     return { headless, disconnected };
+  }
+
+  /**
+   * Forget the current browser. Every client is told, every pending proxy call fails now
+   * rather than at its deadline, and every target and context is gone with the process.
+   */
+  #dropBrowser(): LaunchedChrome | null {
+    const old = this.#chrome;
+    this.#chrome = null;
+    this.#transport = null;
+    this.#onChromeGone();
+    this.#intercepted.clear();
+    this.#inflight.clear();
+    for (const call of this.#internal.values()) call.fail(new Error("Chrome exited"));
+    this.#internal.clear();
+    this.#createQueue = [];
+    this.#endCreate();
+    this.registry.resetTargets();
+    this.#personas.resetContexts();
+    return old;
+  }
+
+  /**
+   * Chrome went away on its own: a window closed, a crash, a kill from outside.
+   *
+   * Before this, the daemon kept its port and answered nothing. Every call from an agent
+   * waited out a 15-second deadline, and the first `/json/version` crashed the process.
+   * Now the browser is relaunched with each persona's context restored, so the next
+   * agent to connect finds a working one. A relaunch that keeps failing is reported, once.
+   */
+  async #onChromeExited(): Promise<void> {
+    if (this.#stopping || !this.#started) return;
+    this.#dropBrowser();
+    this.options.log?.("Chrome exited; relaunching");
+    const delays = this.options.relaunchDelaysMs ?? [0, 2_000, 5_000];
+    let last: Error = new Error("Chrome exited");
+    for (const delay of delays) {
+      if (delay > 0) await new Promise((r) => setTimeout(r, delay));
+      if (this.#stopping) return;
+      try {
+        await this.#launchBrowser();
+        this.options.log?.("Chrome is back");
+        return;
+      } catch (err) {
+        last = err instanceof Error ? err : new Error(String(err));
+        this.options.log?.(`relaunch failed: ${last.message}`);
+        this.#dropBrowser();
+      }
+    }
+    this.options.onChromeLost?.(last);
   }
 
   /** The console link, token and all. Printed by `start`, never logged elsewhere. */
@@ -452,6 +520,7 @@ export class BrowserPersonasDaemon {
   }
 
   async stop(): Promise<void> {
+    this.#stopping = true;
     if (this.#sweep) clearInterval(this.#sweep);
     // Bounded, step by step. Saving the jars matters most, so it goes first, but nothing
     // here may hold the process hostage: a client that never answers a close frame, a
@@ -475,6 +544,7 @@ export class BrowserPersonasDaemon {
     this.#chrome?.kill();
     await within(5_000, this.#chrome?.exited() ?? Promise.resolve());
     this.#started = false;
+    this.#stopping = false;
   }
 
 
@@ -502,19 +572,30 @@ export class BrowserPersonasDaemon {
         reject(new Error(`${method} got no answer from Chrome within ${timeoutMs}ms`));
       }, timeoutMs);
       timer.unref?.();
-      this.#internal.set(id, (result) => {
+      if (!this.#transport || this.#transport.closed) {
         clearTimeout(timer);
-        resolve(result);
+        reject(new Error(`${method}: Chrome is not running`));
+        return;
+      }
+      this.#internal.set(id, {
+        ok: (result) => {
+          clearTimeout(timer);
+          resolve(result);
+        },
+        fail: (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
       });
       const frame: Record<string, unknown> = { id, method, params };
       if (sessionId) frame["sessionId"] = sessionId;
-      this.#transport?.send(frame);
+      this.#transport.send(frame);
     });
   }
 
   #sendUpstreamOnSession(method: string, sessionId: string, params: Record<string, unknown> = {}): void {
     const id = this.#nextUpstreamId++;
-    this.#internal.set(id, () => {});
+    this.#internal.set(id, { ok: () => {}, fail: () => {} });
     this.#transport?.send({ id, method, params, sessionId });
   }
 
@@ -528,7 +609,7 @@ export class BrowserPersonasDaemon {
       const internal = this.#internal.get(id);
       if (internal) {
         this.#internal.delete(id);
-        internal((msg["result"] as Record<string, unknown>) ?? {});
+        internal.ok((msg["result"] as Record<string, unknown>) ?? {});
         return;
       }
       const pending = this.#inflight.get(id);
