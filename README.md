@@ -58,6 +58,17 @@ script  ─────▶ puppeteer.connect() ─CDP ws─┘   ownership · ca
 Chrome is launched with `--remote-debugging-pipe`, not a port, so the proxy holds the only
 connection to it and nothing can reach around the scoping.
 
+**Headless by default.** `browser-personas config headless off` saves a visible window for
+every later `start`; `--headed` or `--headless` on `start` wins for that one run. Chrome
+cannot change mode while it runs, so `browser-personas restart-browser` replaces it in the
+saved mode: logins are saved first, each connected agent is told its browser closed, and
+the new Chrome comes up with every persona's login restored.
+
+**If Chrome goes away on its own** — a window closed by hand, a crash — the daemon
+relaunches it the same way, so the next agent to connect finds a working browser. While
+there is none, HTTP requests get a 502 that says so rather than silence. If the relaunch
+keeps failing, the daemon exits and releases its lock, so `start` can bring up a good one.
+
 **Ownership is by creation.** A tab created through your connection is yours. Popups
 inherit from their opener. Tabs that already existed, or that you opened by hand, belong
 to nobody and are invisible to every agent.
@@ -359,10 +370,12 @@ you, the same as it can read Chrome's. The isolation here is between well-behave
 
 ## Status
 
-v0.10: one chrome-devtools entry, identity chosen at runtime with `use_persona`;
-transparent mode over your own chrome-devtools-mcp; personas that hold several websites
-and survive any login method; the console.
-few SDKs that use it, and Linux vault coverage. The design and a per-milestone record of what the
+v0.12: one chrome-devtools entry, identity chosen at runtime with `use_persona`;
+personas edited, cloned and signed in from the agent's side; transparent mode over your
+own chrome-devtools-mcp; personas that hold several websites and survive any login
+method; the console; headless as a saved setting, and a browser that comes back when it
+closes. Still ahead are per-owner audit logs and rate limits, IndexedDB for the few SDKs
+that use it, and Linux vault coverage. The design and a per-milestone record of what the
 real browser taught us are in [`docs/design.html`](docs/design.html).
 
 ## Development
