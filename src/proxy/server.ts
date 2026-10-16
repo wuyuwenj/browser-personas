@@ -136,6 +136,68 @@ export class BrowserPersonasDaemon {
     return this.#personas;
   }
 
+  #headless = true;
+
+  /** Whether the running Chrome is headless. The saved setting may differ until a relaunch. */
+  get headless(): boolean {
+    return this.#headless;
+  }
+
+  async #launchBrowser(): Promise<void> {
+    const chrome = launchChrome({
+      chromePath: this.options.chromePath,
+      headless: this.#headless,
+      userDataDir: this.options.userDataDir,
+    });
+    this.#chrome = chrome;
+    this.#transport = chrome.transport;
+    chrome.transport.on("message", (msg: Record<string, unknown>) => this.#onUpstream(msg));
+    // Only the CURRENT browser going away means anything; the one replaced by a relaunch
+    // closing a moment later must not tear down the connections made to its successor.
+    chrome.transport.on("close", () => {
+      if (this.#chrome === chrome) this.#onChromeGone();
+    });
+
+    // The proxy keeps its own view of every target, independent of what any client asks
+    // for. Without this a human's pre-existing tabs would be invisible to the registry
+    // and the first agent to connect would inherit them.
+    await this.#callUpstream("Target.setDiscoverTargets", { discover: true });
+
+    // Personas are human-curated, so the set is known at start. Creating their contexts
+    // up front means a connecting client never waits on one.
+    for (const name of this.#personas.names()) {
+      await this.#personas.ensure(name).catch(() => undefined);
+    }
+  }
+
+  /**
+   * Relaunch Chrome, headless or with a window.
+   *
+   * Chrome cannot change mode while it runs, so this replaces the browser: jars are saved
+   * first, every connected agent is told its browser closed (their tabs cannot survive),
+   * and the new browser comes up with each persona's context and login restored. Each
+   * agent's persona choice is kept, so its next page lands where it was.
+   */
+  async restartBrowser(headless: boolean): Promise<{ headless: boolean; disconnected: string[] }> {
+    const disconnected = [...new Set([...this.#clients.values()].map((c) => c.ownerId))];
+    await this.#personas.persistAll().catch(() => undefined);
+
+    const old = this.#chrome;
+    this.#onChromeGone();
+    this.#intercepted.clear();
+    this.#inflight.clear();
+    this.#internal.clear();
+    this.registry.resetTargets();
+    this.#personas.resetContexts();
+
+    this.#headless = headless;
+    this.#chrome = null;
+    old?.kill();
+    await Promise.race([old?.exited() ?? Promise.resolve(), new Promise((r) => setTimeout(r, 5_000))]);
+    await this.#launchBrowser();
+    return { headless, disconnected };
+  }
+
   /** The console link, token and all. Printed by `start`, never logged elsewhere. */
   consoleUrl(): string {
     return `http://${this.options.host}:${this.port}/?t=${this.#consoleToken}`;
@@ -375,25 +437,8 @@ export class BrowserPersonasDaemon {
   async start(): Promise<void> {
     if (this.#started) return;
     this.#started = true;
-    this.#chrome = launchChrome({
-      chromePath: this.options.chromePath,
-      headless: this.options.headless,
-      userDataDir: this.options.userDataDir,
-    });
-    this.#transport = this.#chrome.transport;
-    this.#transport.on("message", (msg: Record<string, unknown>) => this.#onUpstream(msg));
-    this.#transport.on("close", () => this.#onChromeGone());
-
-    // The proxy keeps its own view of every target, independent of what any client asks
-    // for. Without this a human's pre-existing tabs would be invisible to the registry
-    // and the first agent to connect would inherit them.
-    await this.#callUpstream("Target.setDiscoverTargets", { discover: true });
-
-    // Personas are human-curated, so the set is known at start. Creating their contexts
-    // up front means a connecting client never waits on one.
-    for (const name of this.#personas.names()) {
-      await this.#personas.ensure(name).catch(() => undefined);
-    }
+    this.#headless = this.options.headless !== false;
+    await this.#launchBrowser();
 
     await new Promise<void>((resolve) => {
       this.#http.listen(this.options.port, this.options.host, resolve);
@@ -1087,6 +1132,9 @@ export class BrowserPersonasDaemon {
       holdLogin: (persona: string) => this.holdLogin(persona),
       verifyPersona: (persona: string) => this.verifyPersona(persona),
       usePersona: (owner: string, persona: string) => this.usePersona(owner, persona),
+      configDir: this.#configDir,
+      runningHeadless: () => this.#headless,
+      restartBrowser: (headless: boolean) => this.restartBrowser(headless),
       reloadPersona: (persona: string) => {
         this.#personas.refresh(persona);
         void this.#personas.ensure(persona).catch(() => undefined);
@@ -1103,6 +1151,7 @@ export class BrowserPersonasDaemon {
     const visibleOwners = this.registry.owners().filter((o) => o.id !== "__verify");
     return {
       port: this.port,
+      headless: this.#headless,
       chromeAlive: this.#chrome?.process.exitCode === null,
       personas: [...personaNames].sort().map((name) => {
         const manifest = this.#personas.manifest(name);

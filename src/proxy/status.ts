@@ -26,6 +26,8 @@ export type OwnerStatus = {
 
 export type DaemonStatus = {
   port: number;
+  /** Mode of the RUNNING browser; the saved setting can differ until a relaunch. */
+  headless: boolean;
   chromeAlive: boolean;
   personas: PersonaStatus[];
   owners: OwnerStatus[];

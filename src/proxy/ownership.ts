@@ -345,6 +345,21 @@ export class OwnershipRegistry {
       .map((o) => o.id);
   }
 
+  /**
+   * The browser was replaced: every target and session id now refers to nothing. Owners
+   * are kept — they reconnect as the same agents — but hold no tabs.
+   */
+  resetTargets(): void {
+    this.#targets.clear();
+    this.#held.clear();
+    this.#disowned.clear();
+    this.#sessionTarget.clear();
+    for (const owner of this.#owners.values()) {
+      owner.targets.clear();
+      owner.sessions.clear();
+    }
+  }
+
   forgetOwner(ownerId: OwnerId): void {
     const owner = this.#owners.get(ownerId);
     if (!owner) return;

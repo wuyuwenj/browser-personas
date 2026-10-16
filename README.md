@@ -335,6 +335,8 @@ browser-personas personas             list personas, their scope and restriction
 browser-personas console [--open]     print (or open) the local console link
 browser-personas mcp                  the persona registry, as an MCP server
 browser-personas start [--headed]     run the daemon
+browser-personas config [headless on|off]  show or change the saved settings
+browser-personas restart-browser      relaunch Chrome in the saved mode, no daemon restart
 browser-personas status               who holds which tabs
 browser-personas stop
 ```

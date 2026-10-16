@@ -84,6 +84,15 @@ export class PersonaManager {
     return this.#key;
   }
 
+  /**
+   * Drop every live browser context: they belonged to a Chrome that is gone. Leases stay,
+   * because the agents holding them are the same agents; the next `ensure` recreates each
+   * context and replays its jar.
+   */
+  resetContexts(): void {
+    this.#contexts.clear();
+  }
+
   names(): string[] {
     if (!existsSync(this.#personasDir)) return [];
     return readdirSync(this.#personasDir, { withFileTypes: true })

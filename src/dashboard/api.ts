@@ -15,6 +15,7 @@ import { deleteSecret, hasSecret, writeSecret } from "../personas/secrets.js";
 import type { LoginState } from "../personas/loginSession.js";
 import type { VerifyResult } from "../proxy/server.js";
 import type { DaemonStatus } from "../proxy/status.js";
+import { readSettings, writeSettings, type Settings } from "../settings.js";
 
 /**
  * The console's API. Small, JSON-only, and behind the token gate in `guards.ts`.
@@ -26,6 +27,8 @@ import type { DaemonStatus } from "../proxy/status.js";
 export type ApiResult = { status: number; body: unknown };
 
 export type ConsoleState = DaemonStatus & {
+  /** What the next launch will use. Differs from `headless` until the browser restarts. */
+  settings: Settings;
   /** Which personas have a password stored. The password itself never leaves the vault. */
   secrets: Record<string, boolean>;
   logins: LoginState[];
@@ -44,6 +47,9 @@ export type ApiDeps = {
   /** Stop the watcher saving this login by itself. */
   holdLogin: (persona: string) => boolean;
   verifyPersona: (persona: string) => Promise<VerifyResult>;
+  configDir: string;
+  runningHeadless: () => boolean;
+  restartBrowser: (headless: boolean) => Promise<{ headless: boolean; disconnected: string[] }>;
   usePersona: (
     owner: string,
     persona: string,
@@ -97,7 +103,12 @@ export async function handleApi(
     const status = deps.status();
     const secrets: Record<string, boolean> = {};
     for (const persona of status.personas) secrets[persona.name] = hasSecret(deps.personasDir, persona.name);
-    const state: ConsoleState = { ...status, secrets, logins: await deps.loginStates() };
+    const state: ConsoleState = {
+      ...status,
+      settings: readSettings(deps.configDir),
+      secrets,
+      logins: await deps.loginStates(),
+    };
     return ok(state);
   }
 
@@ -123,6 +134,20 @@ export async function handleApi(
     }
     deps.reloadPersona(name);
     return ok({ name, created: true });
+  }
+
+  if (path === "/api/settings") {
+    if (method === "GET") return ok({ ...readSettings(deps.configDir), running: { headless: deps.runningHeadless() } });
+    if (method === "PATCH") {
+      if (typeof body["headless"] !== "boolean") return bad(400, "headless must be true or false.");
+      const next = writeSettings(deps.configDir, { headless: body["headless"] });
+      return ok({ ...next, running: { headless: deps.runningHeadless() } });
+    }
+  }
+
+  if (path === "/api/browser/restart" && method === "POST") {
+    // Relaunch in the SAVED mode, so the setting is the single source of truth.
+    return ok(await deps.restartBrowser(readSettings(deps.configDir).headless));
   }
 
   const ownerMatch = /^\/api\/owners\/([^/]+)\/persona$/.exec(path);

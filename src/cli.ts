@@ -7,6 +7,7 @@ import { knownHosts, proxyUrl, revertHostFile, rewriteHostFile, selfLauncher } f
 import { deriveOwner, planShim, resolveUpstream, runShim } from "./cli/shim.js";
 import { findChrome } from "./chrome/launch.js";
 import { existsSync } from "node:fs";
+import { readSettings, writeSettings } from "./settings.js";
 import { BrowserPersonasDaemon } from "./proxy/server.js";
 import { loginPersona } from "./cli/login.js";
 import { allowedOrigins, loadManifest } from "./personas/manifest.js";
@@ -72,6 +73,8 @@ const HELP = `browser-personas — one Chrome, many agents
   console                              print the local console link (token included)
   mcp                                  the persona registry as an MCP server (6 tools)
   start [--port N] [--headed]          run the daemon in the foreground
+  config [headless on|off]             show or change settings (headless is the default)
+  restart-browser                      relaunch Chrome in the saved mode
   status [--port N]                    who holds which tabs
   stop [--config-dir DIR]              stop a running daemon
 
@@ -188,7 +191,8 @@ async function main(): Promise<number> {
         personasDir: personasDir(dir),
         configDir: configDir(dir),
         chromePath: typeof flags["chrome-path"] === "string" ? flags["chrome-path"] : undefined,
-        headless: flags["headed"] ? false : true,
+        // A flag wins for this run; otherwise the saved setting (`browser-personas config`).
+        headless: flags["headed"] ? false : flags["headless"] ? true : readSettings(configDir(dir)).headless,
         ownership:
           typeof flags["max-tabs"] === "string" ? { maxTabsPerOwner: Number(flags["max-tabs"]) } : undefined,
       });
@@ -281,6 +285,60 @@ async function main(): Promise<number> {
         spawn(process.platform === "darwin" ? "open" : "xdg-open", [url], { stdio: "ignore" }).unref();
       }
       return 0;
+    }
+
+    case "config": {
+      // `config` shows; `config headless on|off` sets. A running daemon keeps its current
+      // mode until the browser is relaunched.
+      const [key, value] = process.argv.slice(3).filter((a) => !a.startsWith("--"));
+      if (key === "headless") {
+        if (value !== "on" && value !== "off") {
+          console.error("usage: browser-personas config headless on|off");
+          return 1;
+        }
+        const next = writeSettings(configDir(dir), { headless: value === "on" });
+        console.log(`headless: ${next.headless ? "on" : "off (a visible Chrome window)"}`);
+        console.log("A running daemon switches when its browser relaunches: browser-personas restart-browser");
+        return 0;
+      }
+      if (key) {
+        console.error(`unknown setting "${key}". Settings: headless`);
+        return 1;
+      }
+      const current = readSettings(configDir(dir));
+      console.log(`headless: ${current.headless ? "on" : "off (a visible Chrome window)"}`);
+      return 0;
+    }
+
+    case "restart-browser": {
+      const { readFileSync } = await import("node:fs");
+      let token = "";
+      try {
+        token = readFileSync(join(runtimeDir(dir), "console.token"), "utf8").trim();
+      } catch {
+        console.error("No daemon token found. Is the daemon running? browser-personas start");
+        return 1;
+      }
+      try {
+        const res = await fetch(`http://${host}:${port}/api/browser/restart`, {
+          method: "POST",
+          headers: { "x-console-token": token, "content-type": "application/json" },
+          body: "{}",
+        });
+        const json = (await res.json()) as { headless?: boolean; disconnected?: string[]; error?: string };
+        if (!res.ok) {
+          console.error(json.error ?? `restart failed (${res.status})`);
+          return 1;
+        }
+        console.log(`browser relaunched ${json.headless ? "headless" : "with a visible window"}`);
+        if (json.disconnected?.length) {
+          console.log(`disconnected (their tabs are gone; they reconnect on the next browser call): ${json.disconnected.join(", ")}`);
+        }
+        return 0;
+      } catch {
+        console.error(`No daemon answering on http://${host}:${port}.`);
+        return 1;
+      }
     }
 
     case "status": {
