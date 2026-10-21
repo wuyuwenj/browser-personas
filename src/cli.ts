@@ -69,6 +69,8 @@ const HELP = `browser-personas — one Chrome, many agents
   exec [--persona NAME] -- CMD...      (what init installs) run chrome-devtools-mcp through
                                        the proxy with a per-session owner id
   login NAME --url URL [--env staging] log a persona in once; the cookies persist
+  login NAME --url URL --plain         same, in a Chrome with no debugger attached (Google
+                                       refuses the other kind); quit it when you are done
   personas                             list personas, their scope and login state
   console                              print the local console link (token included)
   mcp                                  the persona registry as an MCP server (6 tools)
@@ -222,7 +224,7 @@ async function main(): Promise<number> {
       const name = process.argv[3];
       const url = typeof flags["url"] === "string" ? flags["url"] : undefined;
       if (!name || name.startsWith("--") || !url) {
-        console.error("usage: browser-personas login NAME --url https://example.com [--env staging]");
+        console.error("usage: browser-personas login NAME --url https://example.com [--env staging] [--plain]");
         return 1;
       }
       const result = await loginPersona({
@@ -234,6 +236,7 @@ async function main(): Promise<number> {
         env: typeof flags["env"] === "string" ? flags["env"] : undefined,
         username: typeof flags["username"] === "string" ? flags["username"] : undefined,
         description: typeof flags["description"] === "string" ? flags["description"] : undefined,
+        plain: flags["plain"] === true,
       });
       // The count, never the contents.
       console.log(`saved ${result.cookies} cookies for "${name}"${result.identity ? ` (${result.identity})` : ""}`);

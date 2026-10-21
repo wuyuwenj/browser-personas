@@ -41,7 +41,7 @@ export type RegistryDeps = {
   /** Asks the daemon, which answers from inside the persona's own browser context. */
   verify?: (persona: string) => Promise<VerifyResult | null>;
   /** Opens a sign-in window for the persona on this machine; null when the daemon is down. */
-  startLogin?: (persona: string, origin?: string) => Promise<LoginState | null>;
+  startLogin?: (persona: string, origin?: string, plain?: boolean) => Promise<LoginState | null>;
   /** The console link, token included, for the human to finish or watch a login. */
   consoleUrl?: () => string | null;
 };
@@ -330,7 +330,7 @@ export function clonePersona(deps: RegistryDeps, request: CloneRequest): ToolTex
  * watches it, and saves the session the moment the app accepts it. The console link
  * is where the human can see progress or press Finish by hand.
  */
-export async function requestLogin(deps: RegistryDeps, name: string, origin?: string): Promise<ToolText> {
+export async function requestLogin(deps: RegistryDeps, name: string, origin?: string, plain = false): Promise<ToolText> {
   const manifest = loadManifest(deps.personasDir, name);
   if (!manifest) return text(`No persona named "${name}".`, true);
   if (!deps.startLogin) return text("Cannot open a sign-in window from here.", true);
@@ -338,16 +338,27 @@ export async function requestLogin(deps: RegistryDeps, name: string, origin?: st
   if (!account) return text(`"${name}" has no website${origin ? ` at ${origin}` : ""} to sign in to.`, true);
   let state: LoginState | null;
   try {
-    state = await deps.startLogin(name, account.origin);
+    state = await deps.startLogin(name, account.origin, plain);
   } catch (err) {
     return text(err instanceof Error ? err.message : String(err), true);
   }
   if (!state) return text("The browser-personas daemon is not running. Start it with: browser-personas start", true);
   const console = deps.consoleUrl?.();
+  if (plain) {
+    return text(
+      `A plain sign-in window for "${name}" is open on this machine at ${account.origin}: a Chrome with ` +
+        `nothing attached, which is the only kind Google will sign in to. Ask the person at the keyboard ` +
+        `to sign in there, then quit that Chrome (⌘Q on a Mac, not the red button). Nothing can watch the ` +
+        `window, so its exit is the signal: the session is read from its profile as it closes.` +
+        (console ? ` Progress: ${console}` : "") +
+        `\nThen call verify_persona("${name}").`,
+    );
+  }
   return text(
     `A sign-in window for "${name}" is open on this machine at ${account.origin}. Ask the person at the ` +
-      `keyboard to sign in there with the site's own login (not "Sign in with Google": Google refuses ` +
-      `automated windows). The session saves itself once the app accepts it` +
+      `keyboard to sign in there with the site's own login. If the site signs in through Google, which ` +
+      `answers an automated window with "This browser or app may not be secure", call request_login ` +
+      `again with plain: true. The session saves itself once the app accepts it` +
       (account.probe ? ` (${account.probe} answers 2xx)` : "") +
       `, and the window closes.` +
       (console ? ` Progress and a Finish button: ${console}` : "") +

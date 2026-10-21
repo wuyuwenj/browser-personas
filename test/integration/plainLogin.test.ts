@@ -1,0 +1,116 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createServer, type Server } from "node:http";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { launchChrome, type LaunchedChrome } from "../../src/chrome/launch.js";
+import { CdpClient } from "../../src/cdp/client.js";
+import { LoginSession } from "../../src/personas/loginSession.js";
+import { jarPath, loadManifest, saveManifest } from "../../src/personas/manifest.js";
+import { readJar, vaultKey, writeJar } from "../../src/personas/vault.js";
+
+/**
+ * A plain login is one this process cannot see into: the person signs in in a Chrome with
+ * nothing attached and quits it, and the session is read out of the profile afterwards.
+ *
+ * The test stands in for the person with a Chrome it launched itself — debuggable, so it
+ * can quit it the clean way, which is what ⌘Q does — and hands it to the session as the
+ * plain window. Everything after the exit is the real path: the headless relaunch, the
+ * restored session, the capture, the merge with the jar on disk.
+ */
+describe("a plain login", () => {
+  let root: string;
+  let profile: string;
+  let app: Server;
+  let origin: string;
+  let chrome: LaunchedChrome | null = null;
+
+  beforeEach(async () => {
+    root = mkdtempSync(join(tmpdir(), "bp-plain-"));
+    profile = mkdtempSync(join(tmpdir(), "bp-plain-profile-"));
+    app = createServer((req, res) => {
+      if (req.url === "/me") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end("{}");
+        return;
+      }
+      res.writeHead(200, {
+        "content-type": "text/html",
+        // One session cookie and one persistent: the session one is the interesting case,
+        // since Chrome keeps it across a restart only when asked to restore the session.
+        "set-cookie": ["session=abc; Path=/", "keep=1; Path=/; Max-Age=86400"],
+      });
+      res.end('<!doctype html><title>home</title><script>localStorage.setItem("token","t1")</script><p>home');
+    });
+    await new Promise<void>((resolve) => app.listen(0, "127.0.0.1", resolve));
+    origin = `http://127.0.0.1:${(app.address() as { port: number }).port}`;
+  });
+
+  afterEach(async () => {
+    chrome?.kill();
+    await chrome?.exited();
+    app.close();
+    rmSync(root, { recursive: true, force: true });
+    rmSync(profile, { recursive: true, force: true });
+  });
+
+  it("reads the session once the window has been quit, and keeps the jar's other sites", async () => {
+    const personasDir = join(root, "personas");
+    saveManifest(personasDir, { name: "katy", accounts: [{ origin, probe: "/me" }] });
+    // Another site already in the jar: a plain window cannot start from it, so finish
+    // must merge rather than replace.
+    writeJar(jarPath(personasDir, "katy"), vaultKey(root), {
+      version: 2,
+      cookies: [{ name: "other", value: "x", domain: "other.test", path: "/", secure: false, httpOnly: false, session: false, expires: Date.now() / 1000 + 3600 } as never],
+      storage: {},
+    });
+
+    // The person's window, with the page already loaded and its cookies set.
+    chrome = launchChrome({ headless: true, userDataDir: profile, startUrl: `${origin}/` });
+    const cdp = new CdpClient(chrome.transport);
+    for (let i = 0; i < 40; i++) {
+      const all = await cdp.send("Target.getTargets", {});
+      const pages = (all["targetInfos"] as { type: string; url: string }[]).filter((t) => t.type === "page");
+      if (pages.some((p) => p.url.startsWith(origin))) break;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    await new Promise((r) => setTimeout(r, 1_000));
+
+    const session = await LoginSession.start({
+      personasDir,
+      configDir: root,
+      persona: "katy",
+      url: origin,
+      probe: "/me",
+      plainChrome: { chrome: { process: chrome.process, kill: chrome.kill, exited: chrome.exited }, profileDir: profile },
+    });
+
+    const before = await session.state();
+    expect(before.plain).toBe(true);
+    expect(before.signedIn).toBe(false);
+    expect(session.settled).toBe(false);
+    // Finishing early must refuse, not kill the window the person is still using.
+    await expect(session.finish()).rejects.toThrow(/still open/);
+    expect(chrome.process.exitCode).toBeNull();
+
+    // The person quits. Browser.close is Chrome's own clean exit, the one ⌘Q takes.
+    await cdp.send("Browser.close", {}).catch(() => undefined);
+    await chrome.exited();
+    for (let i = 0; i < 50 && !session.settled; i++) await new Promise((r) => setTimeout(r, 100));
+    expect(session.settled).toBe(true);
+    expect((await session.state()).signedIn).toBe(true);
+
+    const saved = await session.finish();
+    chrome = null; // the session closed it
+    expect(saved).toBeGreaterThanOrEqual(3);
+
+    const jar = readJar(jarPath(personasDir, "katy"), vaultKey(root));
+    const names = jar.cookies.map((c) => c.name).sort();
+    expect(names).toEqual(["keep", "other", "session"]);
+    expect(jar.storage[origin]?.local).toEqual({ token: "t1" });
+
+    const manifest = loadManifest(personasDir, "katy");
+    expect(manifest?.accounts?.[0]).toMatchObject({ origin, probe: "/me" });
+    expect(manifest?.auth_origins ?? []).toEqual([]);
+  }, 60_000);
+});

@@ -40,7 +40,7 @@ export type ApiDeps = {
   status: () => DaemonStatus;
   loginStates: () => Promise<LoginState[]>;
   /** `origin` picks which of the persona's websites to sign in to. */
-  startLogin: (persona: string, origin?: string) => Promise<LoginState>;
+  startLogin: (persona: string, origin?: string, plain?: boolean) => Promise<LoginState>;
   finishLogin: (persona: string) => Promise<LoginState>;
   cancelLogin: (persona: string) => Promise<void>;
   autofillLogin: (persona: string) => Promise<boolean>;
@@ -213,7 +213,7 @@ export async function handleApi(
 
     if (method === "POST" && rest === "/login") {
       const origin = typeof body["origin"] === "string" ? body["origin"] : undefined;
-      return ok(await deps.startLogin(name, origin));
+      return ok(await deps.startLogin(name, origin, body["plain"] === true));
     }
     if (method === "POST" && rest === "/login/autofill") return ok({ filled: await deps.autofillLogin(name) });
     if (method === "POST" && rest === "/login/hold") return ok({ held: deps.holdLogin(name) });

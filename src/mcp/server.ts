@@ -149,12 +149,20 @@ const REGISTRY_TOOLS = [
     description:
       "Ask the person at this machine to sign a persona in: a visible Chrome window opens on the " +
       "persona's website, the session is saved as soon as the app accepts it, and the reply " +
-      "carries the console link for them to watch or finish by hand. Call verify_persona afterwards.",
+      "carries the console link for them to watch or finish by hand. Call verify_persona afterwards. " +
+      "For a site that signs in through Google (Gmail, Google Workspace, 'Sign in with Google'), pass " +
+      "plain: true — Google refuses the watched window with 'This browser or app may not be secure'.",
     inputSchema: {
       type: "object",
       properties: {
         name: { type: "string" },
         origin: { type: "string", description: "Which of its websites to sign in to (default: the first)" },
+        plain: {
+          type: "boolean",
+          description:
+            "Open a Chrome with no debugger attached instead. Nothing can watch it, so the person quits " +
+            "it (⌘Q) when done and the session is read from its profile as it exits. Required for Google.",
+        },
       },
       required: ["name"],
     },
@@ -230,10 +238,10 @@ export async function startRegistry(options: RegistryOptions): Promise<void> {
       if (!res?.ok) return null;
       return (await res.json()) as VerifyResult;
     },
-    startLogin: async (persona, origin) => {
+    startLogin: async (persona, origin, plain) => {
       const res = await daemonFetch(options, `/api/personas/${encodeURIComponent(persona)}/login`, {
         method: "POST",
-        body: origin ? { origin } : {},
+        body: { ...(origin ? { origin } : {}), ...(plain ? { plain: true } : {}) },
       });
       if (!res) return null;
       const json = (await res.json()) as LoginState & { error?: string };
@@ -329,7 +337,12 @@ export async function startRegistry(options: RegistryOptions): Promise<void> {
           env: typeof args["env"] === "string" ? args["env"] : undefined,
         });
       case "request_login":
-        return requestLogin(deps, String(args["name"] ?? ""), typeof args["origin"] === "string" ? args["origin"] : undefined);
+        return requestLogin(
+          deps,
+          String(args["name"] ?? ""),
+          typeof args["origin"] === "string" ? args["origin"] : undefined,
+          args["plain"] === true,
+        );
       default:
         return text(`Unknown tool: ${request.params.name}`, true);
     }

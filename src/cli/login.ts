@@ -20,6 +20,8 @@ export type LoginOptions = {
   description?: string;
   /** How long to wait for the sign-in before giving up. */
   timeoutMs?: number;
+  /** A Chrome with no debugger attached; the person quits it when done. For Google. */
+  plain?: boolean;
   onProgress?: (line: string) => void;
 };
 
@@ -51,11 +53,17 @@ export async function loginPersona(
     persona: options.name,
     url: options.url,
     ...(probe ? { probe } : {}),
+    ...(options.plain ? { plain: true } : {}),
   });
 
   const say = options.onProgress ?? ((line: string) => process.stderr.write(`${line}\n`));
-  say(`A browser window opened at ${options.url}. Sign in however that site wants.`);
-  if (!probe) {
+  if (options.plain) {
+    say(`A plain Chrome window opened at ${options.url}. Sign in, then quit that Chrome (⌘Q on a Mac, not the red button).`);
+    say("Nothing is attached to it, so nothing can watch it: the session is read from its profile as it exits.");
+  } else {
+    say(`A browser window opened at ${options.url}. Sign in however that site wants.`);
+  }
+  if (!probe && !options.plain) {
     say("No signed-in path is set yet, so this watches for the app to move you off the page it opened.");
   }
 

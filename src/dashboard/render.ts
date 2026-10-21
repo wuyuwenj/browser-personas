@@ -212,6 +212,10 @@ export function renderConsole(
              and the tokens apps keep in local storage. The provider origins are remembered too, so the persona can
              re-authenticate later without you widening anything by hand. It saves itself the moment the sign-in is
              really done.</p>
+          <p class="hint"><b>Google is the exception.</b> It refuses to sign in to a window anything is attached to
+             ("This browser or app may not be secure"), and the watched window is exactly that. Press
+             <b>Plain window</b> instead: a Chrome with nothing attached opens, you sign in, and you quit it
+             (\u2318Q) when you are done. Its exit is the signal, and the session is read from its profile.</p>
           <p class="hint">A persona can hold several websites — add the rest from its card, and one sign-in session
              covers them all. Its websites are also its fence: outside them, this persona cannot be navigated
              anywhere. A stored password only buys the <b>Fill the form</b> button and is useless for OAuth, so
@@ -259,6 +263,8 @@ function siteRow(p, a) {
     '<div class="who"><code>' + esc(a.origin) + '</code>' + (who ? '<br>' + who : "") + '</div>' +
     '<div class="acts">' +
       '<button data-act="login" data-name="' + esc(p.name) + '" data-origin="' + esc(a.origin) + '">Log in</button>' +
+      '<button data-act="login-plain" data-name="' + esc(p.name) + '" data-origin="' + esc(a.origin) + '" ' +
+        'title="A Chrome with no debugger attached, which is the only kind Google will sign in to. Quit it (\u2318Q) when you are done.">Plain window</button>' +
       '<button data-act="edit-site" data-name="' + esc(p.name) + '" data-origin="' + esc(a.origin) + '">Edit</button>' +
       '<button class="danger" data-act="remove-site" data-name="' + esc(p.name) + '" data-origin="' + esc(a.origin) + '">Remove</button>' +
     '</div></div>';
@@ -320,6 +326,8 @@ function personaCard(p) {
 
   const headline = !login ? "" :
     login.finished ? '<b>Saved.</b> ' + (login.cookiesSaved || 0) + ' cookies kept.' :
+    login.plain && !login.signedIn ? '<b>Signing in to ' + esc(login.url) + ' in a plain window.</b> When you are done, quit that Chrome (\u2318Q, not the red button) — the session is read as it exits.' :
+    login.plain ? '<b>Window closed — reading the session…</b>' :
     !login.signedIn ? '<b>Signing in to ' + esc(login.url) + '…</b> finish in the browser window that opened.' :
     login.autoFinish ? '<b>Signed in' + (login.identity ? ' as ' + esc(login.identity) : "") + ' — saving…</b>' :
     '<b>Signed in.</b> Save when you are done in that window.';
@@ -333,10 +341,10 @@ function personaCard(p) {
       (login.signedIn && !login.autoFinish
         ? '<button class="primary" data-act="finish" data-name="' + esc(p.name) + '">Save this login</button>'
         : "") +
-      (login.autoFinish && !login.signedIn
+      (login.autoFinish && !login.signedIn && !login.plain
         ? '<button data-act="hold" data-name="' + esc(p.name) + '">Do not save automatically</button>'
         : "") +
-      (state.secrets && state.secrets[p.name] ? '<button data-act="autofill" data-name="' + esc(p.name) + '">Fill the form</button>' : "") +
+      (state.secrets && state.secrets[p.name] && !login.plain ? '<button data-act="autofill" data-name="' + esc(p.name) + '">Fill the form</button>' : "") +
       '<button data-act="cancel" data-name="' + esc(p.name) + '">Cancel</button>' +
       '</div></div>'
     : "";
@@ -436,6 +444,7 @@ document.addEventListener("click", async (event) => {
       await api("DELETE", "/api/personas/" + encodeURIComponent(name) + "/accounts", { origin });
     }
     if (act === "login") await api("POST", "/api/personas/" + encodeURIComponent(name) + "/login", { origin });
+    if (act === "login-plain") await api("POST", "/api/personas/" + encodeURIComponent(name) + "/login", { origin, plain: true });
     if (act === "autofill") await api("POST", "/api/personas/" + encodeURIComponent(name) + "/login/autofill", {});
     if (act === "hold") await api("POST", "/api/personas/" + encodeURIComponent(name) + "/login/hold", {});
     if (act === "finish") await api("POST", "/api/personas/" + encodeURIComponent(name) + "/login/finish", {});

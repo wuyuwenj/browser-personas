@@ -311,6 +311,33 @@ Only a name and an app URL are required. Everything else is learned from a real 
   SSO. If you never typed one, the address is read out of the ID token the login left
   behind. A name you set by hand is never overwritten.
 
+### Google is the exception
+
+Google will not sign in to a browser it can tell is automated — "This browser or app may
+not be secure" — and the login window is one: Chrome sets `navigator.webdriver` the moment
+a debugger is attached, and the debugger is how the window is watched. There is no flag
+that leaves the signal off while keeping the pipe, and hiding it is not something this
+tool does. So Gmail, Google Workspace, and any site whose only sign-in is "Sign in with
+Google" use a **plain window** instead:
+
+```
+browser-personas login agent-gmail --url https://mail.google.com --plain
+```
+
+The console has a **Plain window** button next to **Log in**, and `request_login` takes
+`plain: true`. A Chrome with nothing attached opens on the site, you sign in, and you quit
+it when you are done — ⌘Q, not the red button, which on a Mac leaves Chrome running with
+no windows. Nothing can watch that window, so its exit is the signal: the profile is
+launched again, headless and debuggable this time, asked to restore its last session, and
+read. Restoring the session is what carries session cookies across the restart; quitting
+cleanly is what gets them written at all, which is why the tool never kills the window
+for you. What it finds is merged with the jar site by site, so the persona's other logins
+stay. Where you went is read from the restored tabs' own history, so the provider's origin
+is still learned as an `auth_origins` entry.
+
+Once the session is in the jar, the daemon's tabs use it like any other: Google objects to
+a sign-in from an automated browser, not to a signed-in one.
+
 ### Passwords
 
 Storing one is optional, off by default, and useless for OAuth — there is no local
@@ -342,6 +369,7 @@ browser-personas init --no-registry   skip the registry server
 browser-personas init --revert        restore your configs
 browser-personas exec -- CMD...       what init installs; runs CMD through the proxy
 browser-personas login NAME --url U   log a persona in once; saves itself when you are done
+browser-personas login NAME --url U --plain  same, in a Chrome nothing is attached to; for Google
 browser-personas personas             list personas, their scope and restrictions
 browser-personas console [--open]     print (or open) the local console link
 browser-personas mcp                  the persona registry, as an MCP server
@@ -370,11 +398,11 @@ you, the same as it can read Chrome's. The isolation here is between well-behave
 
 ## Status
 
-v0.12: one chrome-devtools entry, identity chosen at runtime with `use_persona`;
+v0.13: one chrome-devtools entry, identity chosen at runtime with `use_persona`;
 personas edited, cloned and signed in from the agent's side; transparent mode over your
 own chrome-devtools-mcp; personas that hold several websites and survive any login
-method; the console; headless as a saved setting, and a browser that comes back when it
-closes. Still ahead are per-owner audit logs and rate limits, IndexedDB for the few SDKs
+method, Google's included, through a plain window; the console; headless as a saved
+setting, and a browser that comes back when it closes. Still ahead are per-owner audit logs and rate limits, IndexedDB for the few SDKs
 that use it, and Linux vault coverage. The design and a per-milestone record of what the
 real browser taught us are in [`docs/design.html`](docs/design.html).
 

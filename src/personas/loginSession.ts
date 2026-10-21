@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { launchChrome, type LaunchedChrome } from "../chrome/launch.js";
+import { launchChrome, launchPlainChrome, type LaunchedChrome, type PlainChrome } from "../chrome/launch.js";
 import { CdpClient } from "../cdp/client.js";
 import {
   findAccount,
@@ -13,6 +13,7 @@ import {
   type PersonaManifest,
 } from "./manifest.js";
 import { readJar, vaultKey, writeJar, type StoredCookie } from "./vault.js";
+import { mergeCookies } from "./cookies.js";
 import { captureStorage, restoreStorage } from "./storage.js";
 import { bestIdentifier, emailFromTokens, IDENTIFIER_SELECTORS, identityForOrigin, sessionValues } from "./identity.js";
 
@@ -43,6 +44,11 @@ export type LoginState = {
   finished: boolean;
   cookiesSaved: number | null;
   error: string | null;
+  /**
+   * A plain window: nothing attached, so nothing can be watched. `signedIn` means the
+   * person has quit it, and the session is read from its profile on finish.
+   */
+  plain: boolean;
 };
 
 export type LoginSessionOptions = {
@@ -59,6 +65,14 @@ export type LoginSessionOptions = {
    * WHAT to send can be asserted without a window opening.
    */
   client?: { cdp: CdpClient; kill: () => void; exited: () => Promise<void> };
+  /**
+   * Sign in in a Chrome with no debugger attached, and read the session out of its
+   * profile once the person has quit it. The only way through Google's sign-in, which
+   * refuses any window it can tell is automated.
+   */
+  plain?: boolean;
+  /** Test seam for plain mode: a browser the test launched itself, on this profile. */
+  plainChrome?: { chrome: PlainChrome; profileDir: string };
 };
 
 export type AppLoad = {
@@ -98,8 +112,11 @@ export class LoginSession {
   readonly url: string;
   readonly startedAt = Date.now();
   #options: LoginSessionOptions;
-  #chrome: LaunchedChrome;
-  #cdp: CdpClient;
+  /** Null in plain mode until the profile is relaunched to read it. */
+  #chrome: LaunchedChrome | null;
+  #cdp: CdpClient | null;
+  #plain: { chrome: PlainChrome; profileDir: string } | null = null;
+  #plainExited = false;
   #pageSession: string | null = null;
   #targetId: string | null = null;
   #finished = false;
@@ -133,7 +150,7 @@ export class LoginSession {
   #autoFinish = true;
   #finishing: Promise<number> | null = null;
 
-  private constructor(options: LoginSessionOptions, chrome: LaunchedChrome, cdp: CdpClient) {
+  private constructor(options: LoginSessionOptions, chrome: LaunchedChrome | null, cdp: CdpClient | null) {
     this.#options = options;
     this.#chrome = chrome;
     this.#cdp = cdp;
@@ -142,6 +159,7 @@ export class LoginSession {
   }
 
   static async start(options: LoginSessionOptions): Promise<LoginSession> {
+    if (options.plain || options.plainChrome) return LoginSession.#startPlain(options);
     const profile = options.client ? null : mkdtempSync(join(tmpdir(), `bp-login-${options.persona}-`));
     // Headed, always: the daemon may be headless, Chrome cannot switch modes while
     // running, and a captcha needs a human looking at it.
@@ -182,6 +200,24 @@ export class LoginSession {
     return session;
   }
 
+  /**
+   * A window this process cannot see into. The existing jar is not replayed, since there
+   * is no way to; what the window produces is merged with the jar's other sites on finish.
+   * The person quits the window when they are done — ⌘Q, not the red button, which on a
+   * Mac leaves Chrome running with no windows — and that exit is the signal to read it.
+   */
+  static async #startPlain(options: LoginSessionOptions): Promise<LoginSession> {
+    const profileDir = options.plainChrome?.profileDir ?? mkdtempSync(join(tmpdir(), `bp-login-${options.persona}-`));
+    const chrome = options.plainChrome?.chrome ?? launchPlainChrome({ userDataDir: profileDir, startUrl: options.url });
+    const session = new LoginSession(options, null, null);
+    session.#plain = { chrome, profileDir };
+    (session as { profileDir?: string }).profileDir = profileDir;
+    void chrome.exited().then(() => {
+      session.#plainExited = true;
+    });
+    return session;
+  }
+
   get probeUrl(): string | null {
     if (!this.#options.probe) return null;
     try {
@@ -195,6 +231,25 @@ export class LoginSession {
     let currentUrl = this.#options.url;
     let probeStatus: number | null = null;
     let signedIn = false;
+
+    if (this.#plain && !this.#finished) {
+      return {
+        persona: this.persona,
+        url: this.url,
+        currentUrl,
+        signedIn: this.#plainExited,
+        identity: null,
+        stableChecks: this.#plainExited ? LoginSession.STABLE_CHECKS : 0,
+        autoFinish: this.#autoFinish,
+        probeStatus,
+        probeUrl: this.probeUrl,
+        startedAt: this.startedAt,
+        finished: false,
+        cookiesSaved: null,
+        error: this.#error,
+        plain: true,
+      };
+    }
 
     if (!this.#finished && this.#pageSession) {
       const resolved = await this.#resolvePage();
@@ -252,6 +307,7 @@ export class LoginSession {
       finished: this.#finished,
       cookiesSaved: this.#cookiesSaved,
       error: this.#error,
+      plain: this.#plain !== null,
     };
   }
 
@@ -265,9 +321,11 @@ export class LoginSession {
    * re-attach to it.
    */
   async #resolvePage(): Promise<string | null> {
+    const cdp = this.#cdp;
+    if (!cdp) return null;
     if (this.#targetId) {
       try {
-        const info = await this.#cdp.send("Target.getTargetInfo", { targetId: this.#targetId });
+        const info = await cdp.send("Target.getTargetInfo", { targetId: this.#targetId });
         const url = (info["targetInfo"] as { url?: string } | undefined)?.url;
         if (url) return url;
       } catch {
@@ -275,14 +333,14 @@ export class LoginSession {
       }
     }
     try {
-      const all = await this.#cdp.send("Target.getTargets", {});
+      const all = await cdp.send("Target.getTargets", {});
       const pages = ((all["targetInfos"] as { targetId: string; type: string; url: string }[] | undefined) ?? [])
         .filter((t) => t.type === "page" && /^https?:/.test(t.url));
       // The throwaway browser holds only the human's own tabs; the newest is where they are.
       const live = pages[pages.length - 1];
       if (!live) return null;
       if (live.targetId !== this.#targetId) {
-        const attached = await this.#cdp.send("Target.attachToTarget", { targetId: live.targetId, flatten: true });
+        const attached = await cdp.send("Target.attachToTarget", { targetId: live.targetId, flatten: true });
         this.#targetId = live.targetId;
         this.#pageSession =
           typeof attached["sessionId"] === "string" ? (attached["sessionId"] as string) : this.#pageSession;
@@ -327,6 +385,8 @@ export class LoginSession {
   }
 
   get settled(): boolean {
+    // Nothing to watch in a plain window; the person quitting it is the whole signal.
+    if (this.#plain) return !this.#finished && this.#plainExited;
     const needed = this.#confirmedByApp ? LoginSession.STABLE_CHECKS : LoginSession.UNCONFIRMED_STABLE_CHECKS;
     return !this.#finished && this.#autoFinish && this.#stable >= needed;
   }
@@ -351,7 +411,7 @@ export class LoginSession {
    * are exactly the app's own calls.
    */
   async #readAppLoad(): Promise<AppLoad | null> {
-    if (!this.#pageSession) return null;
+    if (!this.#pageSession || !this.#cdp) return null;
     try {
       const result = await this.#cdp.send(
         "Runtime.evaluate",
@@ -391,7 +451,7 @@ export class LoginSession {
 
   /** The value sitting in whatever passes for a username field on this page. */
   async #readIdentifier(): Promise<string | null> {
-    if (!this.#pageSession) return null;
+    if (!this.#pageSession || !this.#cdp) return null;
     try {
       const result = await this.#cdp.send(
         "Runtime.evaluate",
@@ -412,7 +472,7 @@ export class LoginSession {
   }
 
   async #evaluateStatus(probe: string): Promise<number | null> {
-    if (!this.#pageSession) return null;
+    if (!this.#pageSession || !this.#cdp) return null;
     try {
       const result = await this.#cdp.send(
         "Runtime.evaluate",
@@ -435,7 +495,7 @@ export class LoginSession {
 
   /** Type the credentials in, when the persona has them stored. Best effort by design. */
   async autofill(): Promise<boolean> {
-    if (!this.#pageSession || !this.#options.autofill) return false;
+    if (!this.#pageSession || !this.#cdp || !this.#options.autofill) return false;
     const { email, password } = this.#options.autofill;
     if (!email || !password) return false;
     try {
@@ -472,21 +532,88 @@ export class LoginSession {
     // The daemon's watcher and the Save button can arrive together; the second must not
     // capture a second time against a browser the first already closed.
     if (this.#finishing) return this.#finishing;
+    // Refused up front rather than inside: a finish that fails closes the browser, and a
+    // plain window the person is still signing in to must not be killed for a click.
+    if (this.#plain && !this.#plainExited) {
+      throw new Error("The sign-in window is still open. Quit that Chrome (⌘Q on a Mac); the session is read as it exits.");
+    }
     this.#finishing = this.#doFinish(extra);
     return this.#finishing;
   }
 
+  /**
+   * The client to read the session with. A plain window has none until the person has
+   * quit it; then the profile is launched again, headless and with a pipe this time, and
+   * asked to restore its last session — which is what carries session cookies across
+   * the restart. (A profile relaunched without that asks for only the persistent ones.)
+   */
+  async #harvestClient(): Promise<CdpClient> {
+    if (this.#cdp) return this.#cdp;
+    const plain = this.#plain;
+    if (!plain) throw new Error("No browser to read the session from.");
+    if (!this.#plainExited) {
+      throw new Error("The sign-in window is still open. Quit that Chrome (⌘Q on a Mac); the session is read as it exits.");
+    }
+    const chrome = launchChrome({ headless: true, userDataDir: plain.profileDir, extraArgs: ["--restore-last-session"] });
+    this.#chrome = chrome;
+    const cdp = new CdpClient(chrome.transport);
+    this.#cdp = cdp;
+    await this.#learnJourney(cdp);
+    return cdp;
+  }
+
+  /**
+   * Where the person went, read from the restored tabs' own back-stacks. The identity
+   * provider's origin is in there, and that is what makes it an auth origin later.
+   */
+  async #learnJourney(cdp: CdpClient): Promise<void> {
+    const app = normalizeOrigin(this.#options.url);
+    const deadline = Date.now() + 5_000;
+    let pages: { targetId: string; url: string }[] = [];
+    while (Date.now() < deadline) {
+      const all = await cdp.send("Target.getTargets", {}).catch(() => ({}) as Record<string, unknown>);
+      pages = ((all["targetInfos"] as { targetId: string; type: string; url: string }[] | undefined) ?? []).filter(
+        (t) => t.type === "page" && /^https?:/.test(t.url),
+      );
+      if (pages.length) break;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    for (const page of pages) {
+      this.#visited.add(normalizeOrigin(page.url));
+      try {
+        const attached = await cdp.send("Target.attachToTarget", { targetId: page.targetId, flatten: true });
+        const sessionId = typeof attached["sessionId"] === "string" ? (attached["sessionId"] as string) : undefined;
+        const history = await cdp.send("Page.getNavigationHistory", {}, sessionId, 5_000);
+        for (const entry of (history["entries"] as { url?: string }[] | undefined) ?? []) {
+          if (entry.url && /^https?:/.test(entry.url)) this.#visited.add(normalizeOrigin(entry.url));
+        }
+      } catch {
+        /* a tab that went away meanwhile */
+      }
+    }
+    const last = pages[pages.length - 1];
+    if (last && normalizeOrigin(last.url) === app) this.#landedAt = last.url;
+  }
+
   async #doFinish(extra: Partial<PersonaManifest>): Promise<number> {
     try {
+      const cdp = await this.#harvestClient();
       // Every cookie in the browser, not just the app's: an OAuth login leaves the
       // provider's session behind too, and that is what makes a silent re-auth work.
-      const result = await this.#cdp.send("Storage.getCookies", {});
-      const cookies = Array.isArray(result["cookies"]) ? (result["cookies"] as StoredCookie[]) : [];
+      const result = await cdp.send("Storage.getCookies", {});
+      let cookies = Array.isArray(result["cookies"]) ? (result["cookies"] as StoredCookie[]) : [];
 
       const appOrigin = normalizeOrigin(this.#options.url);
-      const storage = await captureStorage(this.#cdp, [
-        ...new Set([appOrigin, ...this.#knownOrigins, ...this.#visited]),
-      ]);
+      let storage = await captureStorage(cdp, [...new Set([appOrigin, ...this.#knownOrigins, ...this.#visited])]);
+
+      // A plain window started empty, so its capture is this one sign-in. The persona's
+      // other sites are in the jar on disk and stay there: the sites signed in to here win,
+      // everything else is kept.
+      if (this.#plain) {
+        const previous = readJar(jarPath(this.#options.personasDir, this.persona), vaultKey(this.#options.configDir));
+        cookies = mergeCookies(previous.cookies, cookies) as StoredCookie[];
+        storage = { ...previous.storage, ...storage };
+      }
 
       writeJar(jarPath(this.#options.personasDir, this.persona), vaultKey(this.#options.configDir), {
         version: 2,
@@ -546,8 +673,12 @@ export class LoginSession {
   }
 
   async close(): Promise<void> {
-    this.#chrome.kill();
-    await this.#chrome.exited();
+    // Cancelling a plain window is the one time it is killed rather than quit: the
+    // session was not wanted, so nothing is lost with it.
+    this.#plain?.chrome.kill();
+    await this.#plain?.chrome.exited();
+    this.#chrome?.kill();
+    await this.#chrome?.exited();
     const profile = (this as { profileDir?: string }).profileDir;
     if (profile) rmSync(profile, { recursive: true, force: true });
   }

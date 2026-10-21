@@ -273,8 +273,11 @@ export class BrowserPersonasDaemon {
 
   // ---- login sessions -----------------------------------------------------
 
-  /** `origin` picks which of the persona's websites to sign in to; the first, by default. */
-  async startLogin(persona: string, origin?: string): Promise<LoginState> {
+  /**
+   * `origin` picks which of the persona's websites to sign in to; the first, by default.
+   * `plain` opens a Chrome with nothing attached, for sites that sign in through Google.
+   */
+  async startLogin(persona: string, origin?: string, plain = false): Promise<LoginState> {
     await this.#logins.get(persona)?.close().catch(() => undefined);
     const manifest = loadManifest(this.#personasDir, persona);
     const account = origin && manifest ? findAccount(manifest, origin) : manifest?.accounts?.[0];
@@ -293,6 +296,7 @@ export class BrowserPersonasDaemon {
       persona,
       url: account.origin,
       probe: account.probe,
+      ...(plain ? { plain: true } : {}),
       ...(password && account.username
         ? { autofill: { email: account.username, password } }
         : {}),
@@ -1206,7 +1210,7 @@ export class BrowserPersonasDaemon {
       vaultKey: () => vaultKey(this.#configDir),
       status: () => this.status(),
       loginStates: () => this.loginStates(),
-      startLogin: (persona: string, origin?: string) => this.startLogin(persona, origin),
+      startLogin: (persona: string, origin?: string, plain?: boolean) => this.startLogin(persona, origin, plain),
       finishLogin: (persona: string) => this.finishLogin(persona),
       cancelLogin: (persona: string) => this.cancelLogin(persona),
       autofillLogin: (persona: string) => this.autofillLogin(persona),

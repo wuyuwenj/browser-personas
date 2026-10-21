@@ -29,6 +29,8 @@ export type LaunchOptions = {
   headless?: boolean;
   userDataDir: string;
   extraArgs?: string[];
+  /** The first tab's page. `about:blank` unless told otherwise. */
+  startUrl?: string;
 };
 
 export type LaunchedChrome = {
@@ -61,8 +63,49 @@ function baseArgs(opts: LaunchOptions): string[] {
   ];
   if (opts.headless !== false) args.push("--headless=new");
   if (opts.extraArgs) args.push(...opts.extraArgs);
-  args.push("about:blank");
+  args.push(opts.startUrl ?? "about:blank");
   return args;
+}
+
+/**
+ * The same Chrome with nothing attached: no debugging pipe, so no automation for a page
+ * to see. It is headed by definition — the only reason to launch one is for a person.
+ */
+export function plainChromeArgs(opts: Omit<LaunchOptions, "headless">): string[] {
+  return baseArgs({ ...opts, headless: false }).filter((arg) => arg !== "--remote-debugging-pipe");
+}
+
+export type PlainChrome = {
+  process: ChildProcess;
+  /** SIGKILL. Cookies not yet flushed are lost; use it to cancel, never to finish. */
+  kill: () => void;
+  exited: () => Promise<void>;
+};
+
+/**
+ * A Chrome a person signs in with, which this process cannot talk to.
+ *
+ * Google answers a sign-in from any Chrome with a debugger attached with "This browser
+ * or app may not be secure": the page reads `navigator.webdriver` as set, and that is the
+ * remote-debugging pipe, not a flag that could be left off. So a login that passes
+ * through Google happens in this browser, and the session is read out of its profile
+ * afterwards by a second, debuggable launch of the same profile (`LoginSession`, plain
+ * mode). Quitting is the person's job: SIGTERM is not a clean exit for Chrome and loses
+ * whatever the cookie store has not written yet, while ⌘Q flushes everything.
+ */
+export function launchPlainChrome(opts: Omit<LaunchOptions, "headless">): PlainChrome {
+  const child = spawn(findChrome(opts.chromePath), plainChromeArgs(opts), { stdio: "ignore", detached: false });
+  let killed = false;
+  const kill = () => {
+    if (killed) return;
+    killed = true;
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  };
+  const exited = (): Promise<void> =>
+    child.exitCode !== null || child.signalCode !== null
+      ? Promise.resolve()
+      : new Promise<void>((resolve) => child.once("exit", () => resolve()));
+  return { process: child, kill, exited };
 }
 
 export function launchChrome(opts: LaunchOptions): LaunchedChrome {
