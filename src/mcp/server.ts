@@ -150,8 +150,9 @@ const REGISTRY_TOOLS = [
       "Ask the person at this machine to sign a persona in: a visible Chrome window opens on the " +
       "persona's website, the session is saved as soon as the app accepts it, and the reply " +
       "carries the console link for them to watch or finish by hand. Call verify_persona afterwards. " +
-      "For a site that signs in through Google (Gmail, Google Workspace, 'Sign in with Google'), pass " +
-      "plain: true — Google refuses the watched window with 'This browser or app may not be secure'.",
+      "Google sign-ins are handled for you: Google refuses any automated window, so a site that signs in " +
+      "through Google gets a plain window, and a tab of yours that reaches Google's sign-in page is " +
+      "answered with a note and opens one by itself. Never retry Google's sign-in in your own tab.",
     inputSchema: {
       type: "object",
       properties: {
@@ -160,8 +161,8 @@ const REGISTRY_TOOLS = [
         plain: {
           type: "boolean",
           description:
-            "Open a Chrome with no debugger attached instead. Nothing can watch it, so the person quits " +
-            "it (⌘Q) when done and the session is read from its profile as it exits. Required for Google.",
+            "Force a Chrome with no debugger attached. Nothing can watch it, so the person quits it (⌘Q) " +
+            "when done and the session is read from its profile as it exits. Chosen automatically for Google.",
         },
       },
       required: ["name"],

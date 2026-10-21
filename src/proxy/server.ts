@@ -12,6 +12,7 @@ import { renderConsole } from "../dashboard/render.js";
 import { checkConsoleRequest, loadOrCreateToken } from "../dashboard/guards.js";
 import { handleApi } from "../dashboard/api.js";
 import { LoginSession, type LoginState } from "../personas/loginSession.js";
+import { googleSignInPage, isGoogleAccountsUrl, isGoogleSignInPage, signsInThroughGoogle, type HandOff } from "../personas/google.js";
 import { readSecret } from "../personas/secrets.js";
 import { findAccount, loadManifest, normalizeOrigin } from "../personas/manifest.js";
 import { vaultKey } from "../personas/vault.js";
@@ -113,6 +114,10 @@ export class BrowserPersonasDaemon {
   #personas: PersonaManager;
   #consoleToken: string;
   #logins = new Map<string, LoginSession>();
+  /** The last page outside Google's sign-in that each tab was on: where to come back to. */
+  #lastAppUrl = new Map<string, string>();
+  /** The Google URL each tab was last handed off at, so one sign-in opens one window. */
+  #handedOff = new Map<string, string>();
   /**
    * The persona each owner chose at runtime with `use_persona`. Kept apart from the live
    * owner record because an agent may choose before its browser has connected at all —
@@ -226,6 +231,8 @@ export class BrowserPersonasDaemon {
     this.#transport = null;
     this.#onChromeGone();
     this.#intercepted.clear();
+    this.#lastAppUrl.clear();
+    this.#handedOff.clear();
     this.#inflight.clear();
     for (const call of this.#internal.values()) call.fail(new Error("Chrome exited"));
     this.#internal.clear();
@@ -277,7 +284,7 @@ export class BrowserPersonasDaemon {
    * `origin` picks which of the persona's websites to sign in to; the first, by default.
    * `plain` opens a Chrome with nothing attached, for sites that sign in through Google.
    */
-  async startLogin(persona: string, origin?: string, plain = false): Promise<LoginState> {
+  async startLogin(persona: string, origin?: string, plain = false, startUrl?: string): Promise<LoginState> {
     await this.#logins.get(persona)?.close().catch(() => undefined);
     const manifest = loadManifest(this.#personasDir, persona);
     const account = origin && manifest ? findAccount(manifest, origin) : manifest?.accounts?.[0];
@@ -290,13 +297,16 @@ export class BrowserPersonasDaemon {
     }
 
     const password = readSecret(this.#personasDir, persona, vaultKey(this.#configDir));
+    // A site that signs in through Google gets the plain window from the start; the watched
+    // one would only be refused.
+    const usePlain = plain || signsInThroughGoogle(manifest, account.origin);
     const session = await LoginSession.start({
       personasDir: this.#personasDir,
       configDir: this.#configDir,
       persona,
-      url: account.origin,
+      url: startUrl && normalizeOrigin(startUrl) === normalizeOrigin(account.origin) ? startUrl : account.origin,
       probe: account.probe,
-      ...(plain ? { plain: true } : {}),
+      ...(usePlain ? { plain: true } : {}),
       ...(password && account.username
         ? { autofill: { email: account.username, password } }
         : {}),
@@ -327,7 +337,16 @@ export class BrowserPersonasDaemon {
           return;
         }
         for (const [persona, session] of [...this.#logins]) {
-          await session.state().catch(() => undefined);
+          const state = await session.state().catch(() => undefined);
+          if (state?.needsPlain) {
+            // The watched window reached Google, which will refuse it. Swap it for a plain one.
+            this.options.log?.(`login for ${persona} goes through Google; reopening it as a plain window`);
+            await this.cancelLogin(persona);
+            await this.startLogin(persona, normalizeOrigin(session.url), true, session.url).catch((err: unknown) =>
+              this.options.log?.(`plain login for ${persona} failed: ${err instanceof Error ? err.message : String(err)}`),
+            );
+            continue;
+          }
           if (session.settled) await this.finishLogin(persona).catch(() => undefined);
         }
       })();
@@ -754,6 +773,29 @@ export class BrowserPersonasDaemon {
       isNavigation,
       headers: (request["headers"] as Record<string, string>) ?? {},
     });
+    // Google would refuse this sign-in in this browser: its own sign-in pages, or any of
+    // its accounts pages when the persona's fence does not reach Google, since then the
+    // sign-in cannot even start here. Answer the tab with what to do instead, and open a
+    // window Google will accept for the person at the keyboard; that window is unfenced,
+    // and the Google origin it passes through is learned for next time.
+    if (isNavigation && persona && (isGoogleSignInPage(url) || (!verdict.allowed && isGoogleAccountsUrl(url)))) {
+      const targetId = this.registry.targetOfSession(sessionId);
+      if (targetId) this.#handedOff.set(targetId, url);
+      void this.#handOffGoogle(persona, targetId).then((handOff) => {
+        const html = googleSignInPage(persona, handOff, targetId ? (this.#lastAppUrl.get(targetId) ?? null) : null);
+        this.#sendUpstreamOnSession("Fetch.fulfillRequest", sessionId, {
+          requestId,
+          responseCode: 200,
+          responseHeaders: [
+            { name: "content-type", value: "text/html; charset=utf-8" },
+            { name: "x-blocked-by", value: "browser-personas" },
+          ],
+          body: Buffer.from(html, "utf8").toString("base64"),
+        });
+      });
+      return;
+    }
+
     if (verdict.allowed) {
       const extra = policyHeaders(manifest);
       const headers = Object.entries({
@@ -783,6 +825,53 @@ export class BrowserPersonasDaemon {
     });
   }
 
+  /**
+   * Open a plain sign-in window for a persona whose agent just met Google's sign-in, unless
+   * one is already open. Picks the website the tab came from, so the window starts where
+   * the agent was rather than on the persona's first site.
+   */
+  async #handOffGoogle(persona: string, targetId: string | null): Promise<HandOff> {
+    if (this.#logins.has(persona)) return { kind: "running" };
+    const manifest = this.#personas.manifest(persona);
+    const from = targetId ? this.#lastAppUrl.get(targetId) : undefined;
+    const account =
+      (from ? manifest?.accounts?.find((a) => normalizeOrigin(a.origin) === normalizeOrigin(from)) : undefined) ??
+      manifest?.accounts?.[0];
+    try {
+      await this.startLogin(persona, account?.origin, true, from);
+      this.options.log?.(`${persona} met Google's sign-in; opened a plain sign-in window`);
+      return { kind: "opened" };
+    } catch (err) {
+      return { kind: "failed", reason: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  /**
+   * Track where each agent page is. Google's sign-in is a single-page app, so moving from
+   * the account chooser to the password page never makes a request the interceptor sees;
+   * the URL change is the only sign. Reloading the page then turns it into a navigation,
+   * and the interceptor answers that one.
+   */
+  #noticePageUrl(targetId: string, url: string, ownerId: OwnerId | null): void {
+    if (!/^https?:/.test(url)) return;
+    if (!isGoogleSignInPage(url)) {
+      if (new URL(url).hostname !== "accounts.google.com") this.#lastAppUrl.set(targetId, url);
+      this.#handedOff.delete(targetId);
+      return;
+    }
+    if (!ownerId || this.#handedOff.get(targetId) === url) return;
+    this.#handedOff.set(targetId, url);
+    const session = [...this.#intercepted].find((s) => this.registry.targetOfSession(s) === targetId);
+    if (session) {
+      // A plain navigation to the same URL, so the interceptor answers it like any other.
+      this.#sendUpstreamOnSession("Page.navigate", session, { url });
+      return;
+    }
+    // A persona with no restrictions is not intercepted; still open the window for it.
+    const persona = this.#personaOf(ownerId);
+    if (persona) void this.#handOffGoogle(persona, targetId);
+  }
+
   #routeEvent(msg: Record<string, unknown>, now: number): void {
     const method = String(msg["method"] ?? "");
     const params = (msg["params"] as Record<string, unknown>) ?? {};
@@ -804,6 +893,7 @@ export class BrowserPersonasDaemon {
           },
           now,
         );
+        if (type === "page") this.#noticePageUrl(targetId, String(info["url"] ?? ""), record.ownerId);
         // The tab wrapper Chrome makes for a page an agent asked for. It appears inside
         // that agent's create window and carries no link back to the page id, so the
         // window is what attributes it.

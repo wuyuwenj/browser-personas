@@ -356,9 +356,8 @@ export async function requestLogin(deps: RegistryDeps, name: string, origin?: st
   }
   return text(
     `A sign-in window for "${name}" is open on this machine at ${account.origin}. Ask the person at the ` +
-      `keyboard to sign in there with the site's own login. If the site signs in through Google, which ` +
-      `answers an automated window with "This browser or app may not be secure", call request_login ` +
-      `again with plain: true. The session saves itself once the app accepts it` +
+      `keyboard to sign in there. If the sign-in goes through Google, the window is swapped for a plain ` +
+      `one by itself, since Google refuses automated windows. The session saves itself once the app accepts it` +
       (account.probe ? ` (${account.probe} answers 2xx)` : "") +
       `, and the window closes.` +
       (console ? ` Progress and a Finish button: ${console}` : "") +

@@ -1,4 +1,5 @@
 import { LoginSession } from "../personas/loginSession.js";
+import { signsInThroughGoogle } from "../personas/google.js";
 import { loadManifest, saveManifest, type PersonaManifest } from "../personas/manifest.js";
 
 /**
@@ -46,24 +47,27 @@ export async function loginPersona(
     seeded_at: existing?.seeded_at ?? new Date().toISOString().slice(0, 10),
   };
   saveManifest(options.personasDir, manifest);
+  // A site that signs in through Google gets the plain window from the start: the watched
+  // one would only be refused.
+  const plain = options.plain === true || signsInThroughGoogle(manifest, options.url);
 
-  const session = await LoginSession.start({
+  let session = await LoginSession.start({
     personasDir: options.personasDir,
     configDir: options.configDir,
     persona: options.name,
     url: options.url,
     ...(probe ? { probe } : {}),
-    ...(options.plain ? { plain: true } : {}),
+    ...(plain ? { plain: true } : {}),
   });
 
   const say = options.onProgress ?? ((line: string) => process.stderr.write(`${line}\n`));
-  if (options.plain) {
+  if (plain) {
     say(`A plain Chrome window opened at ${options.url}. Sign in, then quit that Chrome (⌘Q on a Mac, not the red button).`);
     say("Nothing is attached to it, so nothing can watch it: the session is read from its profile as it exits.");
   } else {
     say(`A browser window opened at ${options.url}. Sign in however that site wants.`);
   }
-  if (!probe && !options.plain) {
+  if (!probe && !plain) {
     say("No signed-in path is set yet, so this watches for the app to move you off the page it opened.");
   }
 
@@ -72,6 +76,21 @@ export async function loginPersona(
   try {
     while (Date.now() < deadline) {
       const state = await session.state();
+      if (state.needsPlain) {
+        // Google will refuse this window. Same sign-in, in one it cannot tell is automated.
+        await session.close().catch(() => undefined);
+        session = await LoginSession.start({
+          personasDir: options.personasDir,
+          configDir: options.configDir,
+          persona: options.name,
+          url: options.url,
+          ...(probe ? { probe } : {}),
+          plain: true,
+        });
+        say("This sign-in goes through Google, which refuses that window. A plain one opened instead:");
+        say("sign in there, then quit that Chrome (⌘Q on a Mac, not the red button).");
+        continue;
+      }
       if (state.identity && !announced) {
         announced = true;
         say(`Signing in as ${state.identity}…`);

@@ -15,6 +15,7 @@ import {
 import { readJar, vaultKey, writeJar, type StoredCookie } from "./vault.js";
 import { mergeCookies } from "./cookies.js";
 import { captureStorage, restoreStorage } from "./storage.js";
+import { isGoogleSignInPage } from "./google.js";
 import { bestIdentifier, emailFromTokens, IDENTIFIER_SELECTORS, identityForOrigin, sessionValues } from "./identity.js";
 
 /**
@@ -49,6 +50,11 @@ export type LoginState = {
    * person has quit it, and the session is read from its profile on finish.
    */
   plain: boolean;
+  /**
+   * The watched window has reached a Google sign-in page, which Google will refuse in it.
+   * Whoever drives the session closes it and opens a plain one instead.
+   */
+  needsPlain: boolean;
 };
 
 export type LoginSessionOptions = {
@@ -248,6 +254,7 @@ export class LoginSession {
         cookiesSaved: null,
         error: this.#error,
         plain: true,
+        needsPlain: false,
       };
     }
 
@@ -308,6 +315,7 @@ export class LoginSession {
       cookiesSaved: this.#cookiesSaved,
       error: this.#error,
       plain: this.#plain !== null,
+      needsPlain: !this.#finished && this.#plain === null && isGoogleSignInPage(currentUrl),
     };
   }
 

@@ -314,26 +314,31 @@ Only a name and an app URL are required. Everything else is learned from a real 
 ### Google is the exception
 
 Google will not sign in to a browser it can tell is automated — "This browser or app may
-not be secure" — and the login window is one: Chrome sets `navigator.webdriver` the moment
-a debugger is attached, and the debugger is how the window is watched. There is no flag
-that leaves the signal off while keeping the pipe, and hiding it is not something this
-tool does. So Gmail, Google Workspace, and any site whose only sign-in is "Sign in with
-Google" use a **plain window** instead:
+not be secure" — and every browser this tool drives is one: Chrome sets
+`navigator.webdriver` the moment a debugger is attached, and the debugger is how a window
+is watched. Hiding that is not something this tool does. Instead it hands the sign-in to a
+**plain window**, a Chrome with nothing attached, and does so by itself:
 
-```
-browser-personas login agent-gmail --url https://mail.google.com --plain
-```
+- **An agent's tab that reaches Google's sign-in page** — the address, password,
+  second-factor or refusal page — is answered with a short note instead, and a plain
+  window opens on your Mac for that persona, starting on the site the agent was on. Sign
+  in, quit it, and the agent opens a new tab. Google's account chooser and consent screen
+  are left alone, so a persona that already holds a Google session signs in to other sites
+  with Google inside the agent's own tab.
+- **A login for a site that goes through Google** — Google's own sites, or a persona that
+  has signed in through Google before — opens a plain window from the start, from the
+  console, `request_login` or `login`. A watched login that turns out to reach Google is
+  swapped for a plain one as soon as it gets there.
+- **`--plain`, the Plain window button and `plain: true`** force it for anything else.
 
-The console has a **Plain window** button next to **Log in**, and `request_login` takes
-`plain: true`. A Chrome with nothing attached opens on the site, you sign in, and you quit
-it when you are done — ⌘Q, not the red button, which on a Mac leaves Chrome running with
-no windows. Nothing can watch that window, so its exit is the signal: the profile is
-launched again, headless and debuggable this time, asked to restore its last session, and
-read. Restoring the session is what carries session cookies across the restart; quitting
-cleanly is what gets them written at all, which is why the tool never kills the window
-for you. What it finds is merged with the jar site by site, so the persona's other logins
-stay. Where you went is read from the restored tabs' own history, so the provider's origin
-is still learned as an `auth_origins` entry.
+You sign in and quit the window when you are done — ⌘Q, not the red button, which on a
+Mac leaves Chrome running with no windows. Nothing can watch that window, so its exit is
+the signal: the profile is launched again, headless and debuggable this time, asked to
+restore its last session, and read. Restoring the session is what carries session cookies
+across the restart; quitting cleanly is what gets them written at all, which is why the
+tool never kills the window for you. What it finds is merged with the jar site by site,
+so the persona's other logins stay. Where you went is read from the restored tabs' own
+history, so the provider's origin is still learned as an `auth_origins` entry.
 
 Once the session is in the jar, the daemon's tabs use it like any other: Google objects to
 a sign-in from an automated browser, not to a signed-in one.
@@ -369,7 +374,7 @@ browser-personas init --no-registry   skip the registry server
 browser-personas init --revert        restore your configs
 browser-personas exec -- CMD...       what init installs; runs CMD through the proxy
 browser-personas login NAME --url U   log a persona in once; saves itself when you are done
-browser-personas login NAME --url U --plain  same, in a Chrome nothing is attached to; for Google
+browser-personas login NAME --url U --plain  force a Chrome nothing is attached to (automatic for Google)
 browser-personas personas             list personas, their scope and restrictions
 browser-personas console [--open]     print (or open) the local console link
 browser-personas mcp                  the persona registry, as an MCP server
@@ -398,10 +403,10 @@ you, the same as it can read Chrome's. The isolation here is between well-behave
 
 ## Status
 
-v0.13: one chrome-devtools entry, identity chosen at runtime with `use_persona`;
+v0.14: one chrome-devtools entry, identity chosen at runtime with `use_persona`;
 personas edited, cloned and signed in from the agent's side; transparent mode over your
 own chrome-devtools-mcp; personas that hold several websites and survive any login
-method, Google's included, through a plain window; the console; headless as a saved
+method, Google's included, through a plain window that opens by itself; the console; headless as a saved
 setting, and a browser that comes back when it closes. Still ahead are per-owner audit logs and rate limits, IndexedDB for the few SDKs
 that use it, and Linux vault coverage. The design and a per-milestone record of what the
 real browser taught us are in [`docs/design.html`](docs/design.html).
