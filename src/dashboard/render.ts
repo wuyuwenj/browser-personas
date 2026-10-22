@@ -326,7 +326,7 @@ function personaCard(p) {
 
   const headline = !login ? "" :
     login.finished ? '<b>Saved.</b> ' + (login.cookiesSaved || 0) + ' cookies kept.' :
-    login.plain && !login.signedIn ? '<b>Signing in to ' + esc(login.url) + ' in a plain window.</b> When you are done, quit that Chrome (\u2318Q, not the red button) — the session is read as it exits.' :
+    login.plain && !login.signedIn ? '<b>Signing in to ' + esc(login.url) + ' in a plain window.</b> It closes by itself once you are in' + (login.probeUrl ? ' (on ' + esc(login.probeUrl) + ')' : '') + '. If it does not, quit that Chrome (\u2318Q, not the red button).' :
     login.plain ? '<b>Window closed — reading the session…</b>' :
     !login.signedIn ? '<b>Signing in to ' + esc(login.url) + '…</b> finish in the browser window that opened.' :
     login.autoFinish ? '<b>Signed in' + (login.identity ? ' as ' + esc(login.identity) : "") + ' — saving…</b>' :

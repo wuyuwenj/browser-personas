@@ -76,8 +76,8 @@ export function googleSignInPage(persona: string, handOff: HandOff, returnTo: st
 </body>`;
   }
   const window = handOff.kind === "opened"
-    ? `A plain sign-in window has opened on this machine for the person at the keyboard. They sign in there and quit it (⌘Q); the session is then loaded into persona <b>${esc(persona)}</b> by itself.`
-    : `A sign-in window for persona <b>${esc(persona)}</b> is already open on this machine, waiting for the person at the keyboard to sign in and quit it (⌘Q).`;
+    ? `A plain sign-in window has opened on this machine for the person at the keyboard. They sign in there; the window closes by itself once they are in, and the session is loaded into persona <b>${esc(persona)}</b>.`
+    : `A sign-in window for persona <b>${esc(persona)}</b> is already open on this machine, waiting for the person at the keyboard to sign in.`;
   const next = returnTo
     ? `Ask them to do that, wait, then open <a href="${esc(returnTo)}">${esc(returnTo)}</a> again in a new tab.`
     : "Ask them to do that, wait, then open the page you were on again in a new tab.";

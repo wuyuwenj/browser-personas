@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { PipeTransport } from "../cdp/pipeTransport.js";
 
@@ -79,8 +79,35 @@ export type PlainChrome = {
   process: ChildProcess;
   /** SIGKILL. Cookies not yet flushed are lost; use it to cancel, never to finish. */
   kill: () => void;
+  /**
+   * Quit it the way ⌘Q does, so everything is written first. Resolves false where that is
+   * not possible, and the person quits it themselves.
+   */
+  quit: () => Promise<boolean>;
   exited: () => Promise<void>;
 };
+
+/**
+ * Ask one Chrome to quit normally, by process id.
+ *
+ * SIGTERM is not a normal quit for Chrome on a Mac: the cookie store is not flushed, and a
+ * session saved that way comes back empty (three runs of three). AppKit's terminate sends
+ * that one application the same quit ⌘Q does — every Chrome with its own profile is its
+ * own application, so the person's own Chrome and the daemon's are left alone — and the
+ * cookies survive (three of three).
+ */
+export function quitGracefully(pid: number | undefined): Promise<boolean> {
+  if (process.platform !== "darwin" || !pid) return Promise.resolve(false);
+  const script =
+    `ObjC.import("AppKit");` +
+    `const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(${Math.trunc(pid)});` +
+    `app.isNil() ? "none" : String(app.terminate)`;
+  return new Promise((resolve) => {
+    execFile("osascript", ["-l", "JavaScript", "-e", script], { timeout: 10_000 }, (err, stdout) =>
+      resolve(!err && String(stdout).trim() === "true"),
+    );
+  });
+}
 
 /**
  * A Chrome a person signs in with, which this process cannot talk to.
@@ -105,7 +132,7 @@ export function launchPlainChrome(opts: Omit<LaunchOptions, "headless">): PlainC
     child.exitCode !== null || child.signalCode !== null
       ? Promise.resolve()
       : new Promise<void>((resolve) => child.once("exit", () => resolve()));
-  return { process: child, kill, exited };
+  return { process: child, kill, quit: () => quitGracefully(child.pid), exited };
 }
 
 export function launchChrome(opts: LaunchOptions): LaunchedChrome {

@@ -16,6 +16,7 @@ import { readJar, vaultKey, writeJar, type StoredCookie } from "./vault.js";
 import { mergeCookies } from "./cookies.js";
 import { captureStorage, restoreStorage } from "./storage.js";
 import { isGoogleSignInPage } from "./google.js";
+import { plainLanding, recentVisits } from "./plainHistory.js";
 import { bestIdentifier, emailFromTokens, IDENTIFIER_SELECTORS, identityForOrigin, sessionValues } from "./identity.js";
 
 /**
@@ -123,6 +124,10 @@ export class LoginSession {
   #cdp: CdpClient | null;
   #plain: { chrome: PlainChrome; profileDir: string } | null = null;
   #plainExited = false;
+  /** When the plain window was first seen on a signed-in page. */
+  #plainLandedSince: number | null = null;
+  #plainQuitAsked = false;
+  #plainAt: string | null = null;
   #pageSession: string | null = null;
   #targetId: string | null = null;
   #finished = false;
@@ -224,6 +229,33 @@ export class LoginSession {
     return session;
   }
 
+  /**
+   * Follow the plain window through its profile's history, and quit it once it has sat on
+   * a signed-in page for a moment: the probe's page, or the app after a trip to the
+   * identity provider. The pause lets the app's first calls set their cookies. Where it
+   * cannot be quit from here, the person quits it, as before.
+   */
+  async #watchPlain(): Promise<void> {
+    const plain = this.#plain;
+    if (!plain || this.#plainQuitAsked) return;
+    const visits = await recentVisits(plain.profileDir);
+    if (!visits) return;
+    if (visits[0]) this.#plainAt = visits[0];
+    const landed = plainLanding(visits, this.#options.url, this.#options.probe);
+    if (!landed) {
+      this.#plainLandedSince = null;
+      return;
+    }
+    this.#landedAt = landed;
+    this.#plainLandedSince ??= Date.now();
+    if (Date.now() - this.#plainLandedSince < LoginSession.PLAIN_SETTLE_MS) return;
+    this.#plainQuitAsked = true;
+    if (!(await plain.chrome.quit())) this.#plainQuitAsked = false;
+  }
+
+  /** How long a plain window must stay on a signed-in page before it is quit for the person. */
+  static PLAIN_SETTLE_MS = 3_000;
+
   get probeUrl(): string | null {
     if (!this.#options.probe) return null;
     try {
@@ -239,10 +271,11 @@ export class LoginSession {
     let signedIn = false;
 
     if (this.#plain && !this.#finished) {
+      if (!this.#plainExited) await this.#watchPlain();
       return {
         persona: this.persona,
         url: this.url,
-        currentUrl,
+        currentUrl: this.#plainAt ?? currentUrl,
         signedIn: this.#plainExited,
         identity: null,
         stableChecks: this.#plainExited ? LoginSession.STABLE_CHECKS : 0,

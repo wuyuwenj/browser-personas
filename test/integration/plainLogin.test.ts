@@ -82,7 +82,8 @@ describe("a plain login", () => {
       persona: "katy",
       url: origin,
       probe: "/me",
-      plainChrome: { chrome: { process: chrome.process, kill: chrome.kill, exited: chrome.exited }, profileDir: profile },
+      // A quit that cannot be sent from here: the person quits it, as on Linux.
+      plainChrome: { chrome: { process: chrome.process, kill: chrome.kill, quit: async () => false, exited: chrome.exited }, profileDir: profile },
     });
 
     const before = await session.state();
@@ -112,5 +113,61 @@ describe("a plain login", () => {
     const manifest = loadManifest(personasDir, "katy");
     expect(manifest?.accounts?.[0]).toMatchObject({ origin, probe: "/me" });
     expect(manifest?.auth_origins ?? []).toEqual([]);
+  }, 60_000);
+
+  it("quits the window by itself once the person reaches the signed-in page, and saves", async () => {
+    const personasDir = join(root, "personas");
+    saveManifest(personasDir, { name: "katy", accounts: [{ origin, probe: "/me" }] });
+    const previous = LoginSession.PLAIN_SETTLE_MS;
+    LoginSession.PLAIN_SETTLE_MS = 300;
+    try {
+      chrome = launchChrome({ headless: true, userDataDir: profile, startUrl: `${origin}/` });
+      const cdp = new CdpClient(chrome.transport);
+      let quitAsked = 0;
+      const session = await LoginSession.start({
+        personasDir,
+        configDir: root,
+        persona: "katy",
+        url: origin,
+        probe: "/me",
+        plainChrome: {
+          chrome: {
+            process: chrome.process,
+            kill: chrome.kill,
+            // Browser.close is Chrome's own clean exit, the one ⌘Q and AppKit's terminate take.
+            quit: async () => {
+              quitAsked++;
+              await cdp.send("Browser.close", {}).catch(() => undefined);
+              return true;
+            },
+            exited: chrome.exited,
+          },
+          profileDir: profile,
+        },
+      });
+
+      // Still on the home page: not signed in, so nothing is quit however long it sits.
+      await new Promise((r) => setTimeout(r, 1_500));
+      const { targetInfos } = (await cdp.send("Target.getTargets", {})) as { targetInfos: { targetId: string; type: string }[] };
+      const page = targetInfos.find((t) => t.type === "page")!;
+      const { sessionId } = (await cdp.send("Target.attachToTarget", { targetId: page.targetId, flatten: true })) as { sessionId: string };
+      expect(session.settled).toBe(false);
+
+      // The person arrives on the probe's page. History reaches the file within ~10s.
+      await cdp.send("Page.navigate", { url: `${origin}/me` }, sessionId);
+      for (let i = 0; i < 100 && !session.settled; i++) {
+        await session.state();
+        await new Promise((r) => setTimeout(r, 300));
+      }
+      expect(quitAsked).toBe(1);
+      expect(session.settled).toBe(true);
+
+      await session.finish();
+      chrome = null;
+      const jar = readJar(jarPath(personasDir, "katy"), vaultKey(root));
+      expect(jar.cookies.map((c) => c.name).sort()).toEqual(["keep", "session"]);
+    } finally {
+      LoginSession.PLAIN_SETTLE_MS = previous;
+    }
   }, 60_000);
 });

@@ -322,7 +322,7 @@ is watched. Hiding that is not something this tool does. Instead it hands the si
 - **An agent's tab that reaches Google's sign-in page** — the address, password,
   second-factor or refusal page — is answered with a short note instead, and a plain
   window opens on your Mac for that persona, starting on the site the agent was on. Sign
-  in, quit it, and the agent opens a new tab. Google's account chooser and consent screen
+  in; it closes by itself, and the agent opens a new tab. Google's account chooser and consent screen
   are left alone, so a persona that already holds a Google session signs in to other sites
   with Google inside the agent's own tab.
 - **A login for a site that goes through Google** — Google's own sites, or a persona that
@@ -331,12 +331,18 @@ is watched. Hiding that is not something this tool does. Instead it hands the si
   swapped for a plain one as soon as it gets there.
 - **`--plain`, the Plain window button and `plain: true`** force it for anything else.
 
-You sign in and quit the window when you are done — ⌘Q, not the red button, which on a
-Mac leaves Chrome running with no windows. Nothing can watch that window, so its exit is
-the signal: the profile is launched again, headless and debuggable this time, asked to
-restore its last session, and read. Restoring the session is what carries session cookies
-across the restart; quitting cleanly is what gets them written at all, which is why the
-tool never kills the window for you. What it finds is merged with the jar site by site,
+You sign in, and the window closes by itself once you are in. Nothing is attached to it,
+so it is followed from the outside: Chrome writes every visit to the profile's History
+database about every ten seconds, and once the newest one is the persona's signed-in page
+(its probe, or the site again after a trip to the identity provider) for a few seconds,
+the window is quit the way ⌘Q quits it — AppKit's terminate, sent to that one process, so
+your own Chrome and the daemon's are untouched. That matters: SIGTERM does not flush
+Chrome's cookie store, and a session saved after it comes back empty. Where that quit
+cannot be sent (anywhere but macOS), or the window does not close, quit it yourself — ⌘Q,
+not the red button, which on a Mac leaves Chrome running with no windows. Then the
+profile is launched again, headless and debuggable this time, asked to restore its last
+session, and read. Restoring the session is what carries session cookies across the
+restart. What it finds is merged with the jar site by site,
 so the persona's other logins stay. Where you went is read from the restored tabs' own
 history, so the provider's origin is still learned as an `auth_origins` entry.
 
@@ -403,10 +409,10 @@ you, the same as it can read Chrome's. The isolation here is between well-behave
 
 ## Status
 
-v0.14: one chrome-devtools entry, identity chosen at runtime with `use_persona`;
+v0.15: one chrome-devtools entry, identity chosen at runtime with `use_persona`;
 personas edited, cloned and signed in from the agent's side; transparent mode over your
 own chrome-devtools-mcp; personas that hold several websites and survive any login
-method, Google's included, through a plain window that opens by itself; the console; headless as a saved
+method, Google's included, through a plain window that opens and closes by itself; the console; headless as a saved
 setting, and a browser that comes back when it closes. Still ahead are per-owner audit logs and rate limits, IndexedDB for the few SDKs
 that use it, and Linux vault coverage. The design and a per-milestone record of what the
 real browser taught us are in [`docs/design.html`](docs/design.html).

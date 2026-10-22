@@ -348,8 +348,9 @@ export async function requestLogin(deps: RegistryDeps, name: string, origin?: st
     return text(
       `A plain sign-in window for "${name}" is open on this machine at ${account.origin}: a Chrome with ` +
         `nothing attached, which is the only kind Google will sign in to. Ask the person at the keyboard ` +
-        `to sign in there, then quit that Chrome (⌘Q on a Mac, not the red button). Nothing can watch the ` +
-        `window, so its exit is the signal: the session is read from its profile as it closes.` +
+        `to sign in there. It closes by itself once they reach ` +
+        (account.probe ? `${account.probe}` : `the site again`) +
+        ` (if it does not, they quit it with ⌘Q), and the session is read from its profile as it closes.` +
         (console ? ` Progress: ${console}` : "") +
         `\nThen call verify_persona("${name}").`,
     );

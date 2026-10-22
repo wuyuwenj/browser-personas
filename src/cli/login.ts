@@ -62,8 +62,10 @@ export async function loginPersona(
 
   const say = options.onProgress ?? ((line: string) => process.stderr.write(`${line}\n`));
   if (plain) {
-    say(`A plain Chrome window opened at ${options.url}. Sign in, then quit that Chrome (⌘Q on a Mac, not the red button).`);
-    say("Nothing is attached to it, so nothing can watch it: the session is read from its profile as it exits.");
+    say(`A plain Chrome window opened at ${options.url}. Sign in there; it closes by itself once you are in.`);
+    say(probe
+      ? `"In" means on ${probe}. If it does not close, quit that Chrome (⌘Q on a Mac, not the red button).`
+      : "If it does not close, quit that Chrome (⌘Q on a Mac, not the red button).");
   } else {
     say(`A browser window opened at ${options.url}. Sign in however that site wants.`);
   }
@@ -88,7 +90,7 @@ export async function loginPersona(
           plain: true,
         });
         say("This sign-in goes through Google, which refuses that window. A plain one opened instead:");
-        say("sign in there, then quit that Chrome (⌘Q on a Mac, not the red button).");
+        say("sign in there again; it closes by itself once you are in (or quit it with ⌘Q).");
         continue;
       }
       if (state.identity && !announced) {
