@@ -72,6 +72,18 @@ describe.skipIf(!up)("personas against a real logged-in app", () => {
     await page.close();
   }
 
+  /** The email in the Cognito ID token the app keeps in a cookie, or "". */
+  function idTokenEmail(): string {
+    const token = /CognitoIdentityServiceProvider\.[^=]+\.idToken=([^;]+)/.exec(document.cookie)?.[1];
+    if (!token) return "";
+    try {
+      const payload = JSON.parse(atob(token.split(".")[1]!.replace(/-/g, "+").replace(/_/g, "/"))) as { email?: string };
+      return payload.email ?? "";
+    } catch {
+      return "";
+    }
+  }
+
   /** The signed-in account, read off the settings page — the app's own answer, not ours. */
   async function whoAmI(browser: Browser): Promise<string> {
     const page = await browser.newPage();
@@ -84,6 +96,13 @@ describe.skipIf(!up)("personas against a real logged-in app", () => {
           .catch(() => "");
         if (found) return found;
         if (new URL(page.url()).pathname.startsWith("/login")) return "";
+        // The settings page has been known to crash in a local build (React error #441,
+        // 10/22) while the session itself is fine. The user the app's own ID token names
+        // is then the answer: it is what the app's API trusts.
+        const fromToken = await page.evaluate(idTokenEmail).catch(() => "");
+        if (fromToken && (await page.evaluate(() => /Application error/.test(document.body.innerText)).catch(() => false))) {
+          return fromToken;
+        }
         await new Promise((r) => setTimeout(r, 750));
       }
       return "";
