@@ -264,6 +264,11 @@ export class OwnershipRegistry {
     this.#sessionTarget.delete(sessionId);
   }
 
+  /** Every session known to drive `targetId`: the agents' own, attached to their tab. */
+  sessionsOf(targetId: TargetId): SessionId[] {
+    return [...this.#sessionTarget].filter(([, target]) => target === targetId).map(([session]) => session);
+  }
+
   targetOfSession(sessionId: SessionId): TargetId | null {
     return this.#sessionTarget.get(sessionId) ?? null;
   }

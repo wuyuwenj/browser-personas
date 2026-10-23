@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
-import { BrowserPersonasDaemon } from "../../src/proxy/server.js";
+import { BrowserPersonasDaemon, type DaemonOptions } from "../../src/proxy/server.js";
 import { saveManifest, type PersonaManifest } from "../../src/personas/manifest.js";
 
 export const DOORVEST = "http://localhost:3005";
@@ -69,7 +69,7 @@ export type PersonaHarness = {
 
 export async function startPersonaHarness(
   manifests: PersonaManifest[],
-  options: { root?: string } = {},
+  options: { root?: string; daemon?: Partial<DaemonOptions> } = {},
 ): Promise<PersonaHarness> {
   const root = options.root ?? mkdtempSync(join(tmpdir(), "bp-persona-"));
   const personasDir = join(root, "personas");
@@ -84,6 +84,7 @@ export async function startPersonaHarness(
       configDir: root,
       headless: true,
       sweepIntervalMs: 0,
+      ...options.daemon,
     });
 
   let daemon = make();

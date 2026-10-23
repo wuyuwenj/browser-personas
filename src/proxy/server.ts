@@ -7,6 +7,7 @@ import { launchChrome } from "../chrome/launch.js";
 import type { PipeTransport } from "../cdp/pipeTransport.js";
 import { OwnershipRegistry, type OwnerId, type OwnershipOptions } from "./ownership.js";
 import { PersonaManager } from "./personaManager.js";
+import type { OpenTab } from "../personas/storage.js";
 import { blockedBody, checkRequest, policyHeaders } from "../personas/policy.js";
 import { renderConsole } from "../dashboard/render.js";
 import { checkConsoleRequest, loadOrCreateToken } from "../dashboard/guards.js";
@@ -49,6 +50,12 @@ export type DaemonOptions = {
   onChromeLost?: (error: Error) => void;
   /** Pauses between relaunch attempts, overridable so a test need not wait. */
   relaunchDelaysMs?: number[];
+  /**
+   * How often every live persona is saved, in ms; 0 turns it off. Saving only when an agent
+   * disconnected lost whatever a site renewed in between — and Google replaces its session
+   * cookies while they are in use, so a jar that old is refused when it is replayed.
+   */
+  saveIntervalMs?: number;
 };
 
 type ClientConn = {
@@ -106,6 +113,7 @@ export class BrowserPersonasDaemon {
   #createQueue: (() => void)[] = [];
   #createTimer: NodeJS.Timeout | null = null;
   #sweep: NodeJS.Timeout | null = null;
+  #save: NodeJS.Timeout | null = null;
   #now: () => number;
   #personasDir!: string;
   #configDir!: string;
@@ -137,7 +145,10 @@ export class BrowserPersonasDaemon {
     this.#personas = new PersonaManager(
       this.#personasDir,
       this.#configDir,
-      { call: (method, params, sessionId) => this.#callUpstream(method, params ?? {}, sessionId) },
+      {
+        call: (method, params, sessionId, timeoutMs) => this.#callUpstream(method, params ?? {}, sessionId, timeoutMs),
+        openTabs: (browserContextId) => this.#openTabs(browserContextId),
+      },
     );
     this.#consoleToken = loadOrCreateToken(join(this.#configDir, "run", "console.token"));
     // A handler that rejects must answer the request, never the process: Node exits on an
@@ -194,11 +205,28 @@ export class BrowserPersonasDaemon {
     // and the first agent to connect would inherit them.
     await this.#callUpstream("Target.setDiscoverTargets", { discover: true });
 
-    // Personas are human-curated, so the set is known at start. Creating their contexts
-    // up front means a connecting client never waits on one.
-    for (const name of this.#personas.names()) {
+    // Only the personas in use get a context: the ones live before a relaunch, and the
+    // ones connected agents are on. Creating every persona up front loaded fifteen logins
+    // nobody asked for — in a headed browser, a burst of tabs each time Chrome started.
+    const wanted = new Set([...this.#relaunchPersonas, ...[...this.#clients.values()].map((c) => c.persona)]);
+    this.#relaunchPersonas = [];
+    for (const name of wanted) {
       await this.#personas.ensure(name).catch(() => undefined);
     }
+  }
+
+  /** Personas that had a context in the browser a relaunch replaced. */
+  #relaunchPersonas: string[] = [];
+
+  /** The pages agents have open in a context, each with a session already attached. */
+  #openTabs(browserContextId: string | undefined): OpenTab[] {
+    const out: OpenTab[] = [];
+    for (const target of this.registry.targets()) {
+      if (target.type !== "page" || target.browserContextId !== browserContextId) continue;
+      const sessionId = this.registry.sessionsOf(target.targetId)[0];
+      if (sessionId) out.push({ url: target.url, sessionId });
+    }
+    return out;
   }
 
   /**
@@ -239,7 +267,7 @@ export class BrowserPersonasDaemon {
     this.#createQueue = [];
     this.#endCreate();
     this.registry.resetTargets();
-    this.#personas.resetContexts();
+    this.#relaunchPersonas = this.#personas.resetContexts();
     return old;
   }
 
@@ -540,11 +568,27 @@ export class BrowserPersonasDaemon {
       this.#sweep = setInterval(() => this.sweep(), interval);
       this.#sweep.unref();
     }
+    const saveEvery = this.options.saveIntervalMs ?? 60_000;
+    if (saveEvery > 0) {
+      let saving = false;
+      this.#save = setInterval(() => {
+        if (saving || !this.#chrome) return;
+        saving = true;
+        void this.#personas
+          .persistAll()
+          .catch(() => undefined)
+          .finally(() => {
+            saving = false;
+          });
+      }, saveEvery);
+      this.#save.unref();
+    }
   }
 
   async stop(): Promise<void> {
     this.#stopping = true;
     if (this.#sweep) clearInterval(this.#sweep);
+    if (this.#save) clearInterval(this.#save);
     // Bounded, step by step. Saving the jars matters most, so it goes first, but nothing
     // here may hold the process hostage: a client that never answers a close frame, a
     // browser that never answers a CDP call, a console tab keeping a connection alive.
@@ -632,7 +676,11 @@ export class BrowserPersonasDaemon {
       const internal = this.#internal.get(id);
       if (internal) {
         this.#internal.delete(id);
-        internal.ok((msg["result"] as Record<string, unknown>) ?? {});
+        // An error is an error. Answering it as an empty success is how a restore whose
+        // setCookies Chrome refused looked finished, leaving a cleared context to be saved.
+        const error = msg["error"] as { message?: string } | undefined;
+        if (error) internal.fail(new Error(error.message ?? "CDP error"));
+        else internal.ok((msg["result"] as Record<string, unknown>) ?? {});
         return;
       }
       const pending = this.#inflight.get(id);

@@ -116,3 +116,39 @@ export async function restoreStorage(
   }
   return restored;
 }
+
+/** A tab an agent already has open, and a debugger session already attached to it. */
+export type OpenTab = { url: string; sessionId: string };
+
+/**
+ * Read storage from tabs that are already open, one per origin, without opening any.
+ *
+ * Saving used to open a throwaway tab per origin, which in a context that had just lost
+ * its cookies set a few fresh analytics ones and was then saved as the persona's login.
+ * An agent's own tab is where a token is actually being kept current, so it is the right
+ * place to read it from; an origin with no tab open keeps what was saved last.
+ */
+export async function captureStorageFromTabs(
+  cdp: Cdp,
+  tabs: OpenTab[],
+  origins: Set<string>,
+): Promise<StorageByOrigin> {
+  const out: StorageByOrigin = {};
+  for (const tab of tabs) {
+    let origin: string;
+    try {
+      origin = new URL(tab.url).origin;
+    } catch {
+      continue;
+    }
+    if (!origins.has(origin) || out[origin]) continue;
+    try {
+      const result = await cdp.send("Runtime.evaluate", { expression: READ_SCRIPT, returnByValue: true }, tab.sessionId, 5_000);
+      const value = (result["result"] as { value?: OriginStorage } | undefined)?.value;
+      if (value && Object.keys(value.local).length + Object.keys(value.session).length > 0) out[origin] = value;
+    } catch {
+      // A tab mid-navigation or just closed; the next save gets it.
+    }
+  }
+  return out;
+}

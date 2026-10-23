@@ -62,7 +62,8 @@ connection to it and nothing can reach around the scoping.
 every later `start`; `--headed` or `--headless` on `start` wins for that one run. Chrome
 cannot change mode while it runs, so `browser-personas restart-browser` replaces it in the
 saved mode: logins are saved first, each connected agent is told its browser closed, and
-the new Chrome comes up with every persona's login restored.
+the new Chrome comes up with the logins of the personas that were in use restored. A persona
+gets its browser context the first time an agent uses it, not at start.
 
 **If Chrome goes away on its own** — a window closed by hand, a crash — the daemon
 relaunches it the same way, so the next agent to connect finds a working browser. While
@@ -229,6 +230,28 @@ line:
 
 Once, not on every call. Mark a persona `exclusive: true` to hand it to one agent at a
 time instead; the second gets a refusal naming the holder.
+
+So one signed-in persona serves any number of agents at once, each in its own tabs: sign
+in once and every agent on it is signed in. There is no need for a persona per agent.
+
+## Logins stay saved
+
+A login is written to the persona's jar when it finishes, and then **every minute** while
+the daemon runs, when an agent disconnects, and when the daemon stops. The minute matters:
+Google replaces its session cookies while they are in use and stops honouring the old
+ones, and Cognito and Supabase renew their tokens, so a jar saved only at the end holds a
+session the site has already moved past.
+
+Saving can never erase a login. What is written is the live session merged, site by site,
+over the saved one: a site the browser holds cookies for replaces what was saved, and a
+site it holds none for keeps them. A persona is not saved until its jar has been loaded
+back after a restart, a restore that Chrome refuses part of puts back every cookie it does
+take, and the jar it replaces is kept as `cookies.enc.prev`. Browser storage (Supabase's
+token, for one) is read from the tabs agents already have open on the persona's websites,
+so a sign-in done in an agent's own tab is kept too.
+
+What no jar can do is outlive the site's own session: QuickBooks, for one, signs out after
+1–3 idle hours (Account and Settings → Advanced).
 
 ## The login saves itself
 
@@ -409,11 +432,12 @@ you, the same as it can read Chrome's. The isolation here is between well-behave
 
 ## Status
 
-v0.15: one chrome-devtools entry, identity chosen at runtime with `use_persona`;
+v0.16: one chrome-devtools entry, identity chosen at runtime with `use_persona`;
 personas edited, cloned and signed in from the agent's side; transparent mode over your
 own chrome-devtools-mcp; personas that hold several websites and survive any login
 method, Google's included, through a plain window that opens and closes by itself; the console; headless as a saved
-setting, and a browser that comes back when it closes. Still ahead are per-owner audit logs and rate limits, IndexedDB for the few SDKs
+setting, a browser that comes back when it closes, and logins saved every minute that a
+crash or a restart cannot erase. Still ahead are per-owner audit logs and rate limits, IndexedDB for the few SDKs
 that use it, and Linux vault coverage. The design and a per-milestone record of what the
 real browser taught us are in [`docs/design.html`](docs/design.html).
 
