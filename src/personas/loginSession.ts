@@ -12,7 +12,7 @@ import {
   upsertAccount,
   type PersonaManifest,
 } from "./manifest.js";
-import { readJar, vaultKey, writeJar, type StoredCookie } from "./vault.js";
+import { readJar, vaultKey, writeJar, type Jar, type StoredCookie } from "./vault.js";
 import { mergeCookies } from "./cookies.js";
 import { captureStorage, restoreStorage } from "./storage.js";
 import { isGoogleSignInPage } from "./google.js";
@@ -212,13 +212,21 @@ export class LoginSession {
   }
 
   /**
-   * A window this process cannot see into. The existing jar is not replayed, since there
-   * is no way to; what the window produces is merged with the jar's other sites on finish.
-   * The person quits the window when they are done — ⌘Q, not the red button, which on a
-   * Mac leaves Chrome running with no windows — and that exit is the signal to read it.
+   * A window this process cannot see into. The person quits it when they are done — ⌘Q,
+   * not the red button, which on a Mac leaves Chrome running with no windows — and that
+   * exit is the signal to read it.
+   *
+   * The existing jar goes into its profile first, by a short headless launch with the pipe
+   * that has closed before the window opens. Without it, signing a persona in to one site
+   * meant signing in again to every site on the way: kobe-stage's app sits behind Vercel,
+   * and a jar holding a good Vercel login still opened on Vercel's sign-in page.
    */
   static async #startPlain(options: LoginSessionOptions): Promise<LoginSession> {
     const profileDir = options.plainChrome?.profileDir ?? mkdtempSync(join(tmpdir(), `bp-login-${options.persona}-`));
+    if (!options.plainChrome) {
+      const existingJar = readJar(jarPath(options.personasDir, options.persona), vaultKey(options.configDir));
+      await seedProfile(profileDir, existingJar.cookies, existingJar.storage).catch(() => undefined);
+    }
     const chrome = options.plainChrome?.chrome ?? launchPlainChrome({ userDataDir: profileDir, startUrl: options.url });
     const session = new LoginSession(options, null, null);
     session.#plain = { chrome, profileDir };
@@ -722,5 +730,37 @@ export class LoginSession {
     await this.#chrome?.exited();
     const profile = (this as { profileDir?: string }).profileDir;
     if (profile) rmSync(profile, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Write a jar into a profile no browser is using, so the next Chrome on it starts signed in.
+ *
+ * A session cookie lives only as long as the browser that holds it, and this one closes
+ * before the person's window opens; each is written with a day's expiry instead, which
+ * outlives any sign-in and still ends.
+ */
+export async function seedProfile(
+  profileDir: string,
+  cookies: StoredCookie[],
+  storage: Jar["storage"],
+): Promise<void> {
+  if (cookies.length === 0 && Object.keys(storage).length === 0) return;
+  const chrome = launchChrome({ headless: true, userDataDir: profileDir });
+  const cdp = new CdpClient(chrome.transport);
+  try {
+    const dayFromNow = Date.now() / 1000 + 86_400;
+    const lasting = cookies.map((c) =>
+      typeof c["expires"] === "number" && c["expires"] > 0 ? c : { ...c, session: false, expires: dayFromNow },
+    );
+    // Storage first: restoring it loads each site, and a site's page sets cookies of its
+    // own, which must not land on top of the jar's.
+    if (Object.keys(storage).length > 0) await restoreStorage(cdp, storage).catch(() => 0);
+    if (lasting.length > 0) await cdp.send("Storage.setCookies", { cookies: lasting });
+    // A normal close, which writes the cookie store out; a kill would lose it.
+    await cdp.send("Browser.close", {}).catch(() => undefined);
+    await Promise.race([chrome.exited(), new Promise((resolve) => setTimeout(resolve, 10_000))]);
+  } finally {
+    chrome.kill();
   }
 }

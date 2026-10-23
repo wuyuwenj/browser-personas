@@ -354,6 +354,11 @@ is watched. Hiding that is not something this tool does. Instead it hands the si
   swapped for a plain one as soon as it gets there.
 - **`--plain`, the Plain window button and `plain: true`** force it for anything else.
 
+The window starts with everything the persona already holds. Before it opens, its profile
+is filled from the jar by a short headless launch that has quit by the time you see the
+window, so nothing is attached while you sign in. A persona whose app sits behind Vercel,
+say, opens past Vercel and asks only for the app's own sign-in.
+
 You sign in, and the window closes by itself once you are in. Nothing is attached to it,
 so it is followed from the outside: Chrome writes every visit to the profile's History
 database about every ten seconds, and once the newest one is the persona's signed-in page
@@ -432,10 +437,10 @@ you, the same as it can read Chrome's. The isolation here is between well-behave
 
 ## Status
 
-v0.16: one chrome-devtools entry, identity chosen at runtime with `use_persona`;
+v0.17: one chrome-devtools entry, identity chosen at runtime with `use_persona`;
 personas edited, cloned and signed in from the agent's side; transparent mode over your
 own chrome-devtools-mcp; personas that hold several websites and survive any login
-method, Google's included, through a plain window that opens and closes by itself; the console; headless as a saved
+method, Google's included, through a plain window that opens already signed in to the rest and closes by itself; the console; headless as a saved
 setting, a browser that comes back when it closes, and logins saved every minute that a
 crash or a restart cannot erase. Still ahead are per-owner audit logs and rate limits, IndexedDB for the few SDKs
 that use it, and Linux vault coverage. The design and a per-milestone record of what the

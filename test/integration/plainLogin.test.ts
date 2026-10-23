@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { launchChrome, type LaunchedChrome } from "../../src/chrome/launch.js";
 import { CdpClient } from "../../src/cdp/client.js";
-import { LoginSession } from "../../src/personas/loginSession.js";
+import { LoginSession, seedProfile } from "../../src/personas/loginSession.js";
 import { jarPath, loadManifest, saveManifest } from "../../src/personas/manifest.js";
 import { readJar, vaultKey, writeJar } from "../../src/personas/vault.js";
 
@@ -29,6 +29,11 @@ describe("a plain login", () => {
     root = mkdtempSync(join(tmpdir(), "bp-plain-"));
     profile = mkdtempSync(join(tmpdir(), "bp-plain-profile-"));
     app = createServer((req, res) => {
+      if (req.url === "/blank") {
+        res.writeHead(200, { "content-type": "text/html" });
+        res.end("<!doctype html><title>blank</title>");
+        return;
+      }
       if (req.url === "/me") {
         res.writeHead(200, { "content-type": "application/json" });
         res.end("{}");
@@ -57,8 +62,8 @@ describe("a plain login", () => {
   it("reads the session once the window has been quit, and keeps the jar's other sites", async () => {
     const personasDir = join(root, "personas");
     saveManifest(personasDir, { name: "katy", accounts: [{ origin, probe: "/me" }] });
-    // Another site already in the jar: a plain window cannot start from it, so finish
-    // must merge rather than replace.
+    // Another site already in the jar. This window was not seeded with it (the test hands
+    // in its own), so finish must merge rather than replace.
     writeJar(jarPath(personasDir, "katy"), vaultKey(root), {
       version: 2,
       cookies: [{ name: "other", value: "x", domain: "other.test", path: "/", secure: false, httpOnly: false, session: false, expires: Date.now() / 1000 + 3600 } as never],
@@ -113,6 +118,38 @@ describe("a plain login", () => {
     const manifest = loadManifest(personasDir, "katy");
     expect(manifest?.accounts?.[0]).toMatchObject({ origin, probe: "/me" });
     expect(manifest?.auth_origins ?? []).toEqual([]);
+  }, 60_000);
+
+  it("opens the window already signed in to the jar's sites, session cookies and storage too", async () => {
+    await seedProfile(
+      profile,
+      [
+        { name: "session", value: "s1", domain: "127.0.0.1", path: "/", secure: false, httpOnly: true, session: true, expires: -1 },
+        { name: "keep", value: "k1", domain: "127.0.0.1", path: "/", secure: false, httpOnly: false, session: false, expires: Date.now() / 1000 + 3600 },
+        { name: "vercel", value: "v1", domain: "other.test", path: "/", secure: false, httpOnly: true, session: false, expires: Date.now() / 1000 + 3600 },
+      ] as never,
+      { [origin]: { local: { token: "t0" }, session: {} } },
+    );
+
+    // What the person's window starts with: the profile alone, nothing restored.
+    chrome = launchChrome({ headless: true, userDataDir: profile, startUrl: `${origin}/blank` });
+    const cdp = new CdpClient(chrome.transport);
+    const cookies = (await cdp.send("Storage.getCookies", {}))["cookies"] as { name: string; value: string }[];
+    expect(cookies.map((c) => `${c.name}=${c.value}`).sort()).toEqual(["keep=k1", "session=s1", "vercel=v1"]);
+
+    let page: { targetId: string } | undefined;
+    for (let i = 0; i < 40 && !page; i++) {
+      const all = await cdp.send("Target.getTargets", {});
+      page = (all["targetInfos"] as { targetId: string; type: string; url: string }[]).find((t) => t.type === "page" && t.url.startsWith(origin));
+      if (!page) await new Promise((r) => setTimeout(r, 250));
+    }
+    const attached = await cdp.send("Target.attachToTarget", { targetId: page!.targetId, flatten: true });
+    const read = await cdp.send(
+      "Runtime.evaluate",
+      { expression: 'localStorage.getItem("token")', returnByValue: true },
+      attached["sessionId"] as string,
+    );
+    expect((read["result"] as { value: unknown }).value).toBe("t0");
   }, 60_000);
 
   it("quits the window by itself once the person reaches the signed-in page, and saves", async () => {
