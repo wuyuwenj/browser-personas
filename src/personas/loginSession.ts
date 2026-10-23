@@ -128,6 +128,7 @@ export class LoginSession {
   #plainLandedSince: number | null = null;
   #plainQuitAsked = false;
   #plainAt: string | null = null;
+  #plainOpenedAt = 0;
   #pageSession: string | null = null;
   #targetId: string | null = null;
   #finished = false;
@@ -227,8 +228,10 @@ export class LoginSession {
       const existingJar = readJar(jarPath(options.personasDir, options.persona), vaultKey(options.configDir));
       await seedProfile(profileDir, existingJar.cookies, existingJar.storage).catch(() => undefined);
     }
+    const openedAt = Date.now();
     const chrome = options.plainChrome?.chrome ?? launchPlainChrome({ userDataDir: profileDir, startUrl: options.url });
     const session = new LoginSession(options, null, null);
+    session.#plainOpenedAt = openedAt;
     session.#plain = { chrome, profileDir };
     (session as { profileDir?: string }).profileDir = profileDir;
     void chrome.exited().then(() => {
@@ -246,7 +249,7 @@ export class LoginSession {
   async #watchPlain(): Promise<void> {
     const plain = this.#plain;
     if (!plain || this.#plainQuitAsked) return;
-    const visits = await recentVisits(plain.profileDir);
+    const visits = await recentVisits(plain.profileDir, 50, this.#plainOpenedAt);
     if (!visits) return;
     if (visits[0]) this.#plainAt = visits[0];
     const landed = plainLanding(visits, this.#options.url, this.#options.probe);

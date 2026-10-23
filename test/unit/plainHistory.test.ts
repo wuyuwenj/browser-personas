@@ -12,6 +12,12 @@ describe("deciding from a plain window's history that the sign-in is done", () =
     // Past Vercel, on the app's home page, not yet signed in to the app.
     expect(plainLanding([`${APP}/`, "https://vercel.com/login"], APP, "/wallet")).toBeNull();
     expect(plainLanding([`${APP}/walletish`], APP, "/wallet")).toBeNull();
+    // On the probe's page without any sign-in on the way: a site that shows it signed out.
+    const INTUIT = "https://developer.intuit.com";
+    expect(plainLanding([`${INTUIT}/app/developer/homepage`, `${INTUIT}/`], INTUIT, "/app/developer/homepage")).toBeNull();
+    expect(
+      plainLanding([`${INTUIT}/app/developer/homepage`, "https://accounts.intuit.com/app/sign-in", `${INTUIT}/`], INTUIT, "/app/developer/homepage"),
+    ).toBe(`${INTUIT}/app/developer/homepage`);
   });
 
   it("without a probe: back on the app, off any sign-in page, after leaving it", () => {

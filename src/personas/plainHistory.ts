@@ -37,8 +37,13 @@ async function loadSqlite(): Promise<Sqlite> {
   return sqlite;
 }
 
-/** Recent visits in the profile, newest first. Null when there is nothing readable yet. */
-export async function recentVisits(profileDir: string, limit = 50): Promise<string[] | null> {
+/**
+ * Recent visits in the profile, newest first. Null when there is nothing readable yet.
+ *
+ * `sinceMs` leaves out what came before the person's window: the profile is filled from
+ * the jar first, and the visits that does are not the person's.
+ */
+export async function recentVisits(profileDir: string, limit = 50, sinceMs = 0): Promise<string[] | null> {
   const source = join(profileDir, "Default", "History");
   if (!existsSync(source)) return null;
   const dir = mkdtempSync(join(tmpdir(), "bp-history-"));
@@ -52,8 +57,11 @@ export async function recentVisits(profileDir: string, limit = 50): Promise<stri
     const db = new DatabaseSync(copy, { readOnly: true });
     try {
       const rows = db
-        .prepare("SELECT u.url AS url FROM visits v JOIN urls u ON u.id = v.url ORDER BY v.visit_time DESC LIMIT ?")
-        .all(limit) as { url: string }[];
+        .prepare(
+          "SELECT u.url AS url FROM visits v JOIN urls u ON u.id = v.url WHERE v.visit_time >= ? ORDER BY v.visit_time DESC LIMIT ?",
+        )
+        // Chrome counts microseconds from 1601.
+        .all(sinceMs > 0 ? (sinceMs + 11_644_473_600_000) * 1000 : 0, limit) as { url: string }[];
       return rows.map((r) => r.url);
     } finally {
       db.close();
@@ -74,8 +82,11 @@ const SIGN_IN_PATH = /\/(log-?in|sign-?in|auth|oauth|sso|callback)\b/i;
  * Judged on the newest visit only, which is the page they are on: a redirect away from a
  * signed-in page (to /login, say) is a newer visit and so counts against it.
  *
- * - With a probe, the newest visit must be the probe's page on the app's origin. A probe
- *   is a page that only a signed-in user stays on, so arriving there is the app's answer.
+ * - With a probe, the newest visit must be the probe's page on the app's origin, reached
+ *   after a sign-in step: a sign-in page of the app's own, or a trip somewhere else. The
+ *   page alone is not enough, since a probe is chosen to answer a fetch and some apps show
+ *   it signed out too — Intuit's developer homepage does, and a window that opened on the
+ *   site went there by itself and was closed before anyone had signed in.
  * - Without one, it must be a non-sign-in page on the app's origin, reached after a visit
  *   somewhere else: the trip out to the identity provider and back.
  */
@@ -98,15 +109,32 @@ export function plainLanding(visits: string[], appUrl: string, probe?: string): 
       /* a bare path */
     }
     const base = path.replace(/\/+$/, "") || "/";
-    return url.pathname === base || url.pathname.startsWith(`${base}/`) ? newest : null;
+    const onProbe = url.pathname === base || url.pathname.startsWith(`${base}/`);
+    return onProbe && signedInOnTheWay(visits.slice(1), app) ? newest : null;
   }
   if (SIGN_IN_PATH.test(url.pathname)) return null;
-  const leftAndCameBack = visits.slice(1).some((v) => {
+  return leftApp(visits.slice(1), app) ? newest : null;
+}
+
+function leftApp(visits: string[], app: string): boolean {
+  return visits.some((v) => {
     try {
       return /^https?:/.test(v) && normalizeOrigin(v) !== app;
     } catch {
       return false;
     }
   });
-  return leftAndCameBack ? newest : null;
+}
+
+function signedInOnTheWay(visits: string[], app: string): boolean {
+  return (
+    leftApp(visits, app) ||
+    visits.some((v) => {
+      try {
+        return normalizeOrigin(v) === app && SIGN_IN_PATH.test(new URL(v).pathname);
+      } catch {
+        return false;
+      }
+    })
+  );
 }

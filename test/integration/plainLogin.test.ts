@@ -190,7 +190,11 @@ describe("a plain login", () => {
       const { sessionId } = (await cdp.send("Target.attachToTarget", { targetId: page.targetId, flatten: true })) as { sessionId: string };
       expect(session.settled).toBe(false);
 
-      // The person arrives on the probe's page. History reaches the file within ~10s.
+      // The person signs in and arrives on the probe's page. History reaches the file within
+      // ~10s. The sign-in page on the way matters: the probe's page alone may be one the
+      // site shows signed out too.
+      await cdp.send("Page.navigate", { url: `${origin}/login` }, sessionId);
+      await new Promise((r) => setTimeout(r, 500));
       await cdp.send("Page.navigate", { url: `${origin}/me` }, sessionId);
       for (let i = 0; i < 100 && !session.settled; i++) {
         await session.state();
