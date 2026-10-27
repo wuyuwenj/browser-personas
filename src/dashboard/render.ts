@@ -404,8 +404,31 @@ async function refresh(force) {
   if (open.kind && !force && !loginRunning) return;
   try {
     state = await api("GET", "/api/state");
+    // A sign-in's progress still has to show, so the form is redrawn with it — carrying over
+    // what has been chosen and not yet saved. Without that, a dropdown changed while any
+    // sign-in was running snapped back two seconds later (10/27: read_only on qbo).
+    const draft = open.kind && !force ? keepDraft() : null;
     render();
+    if (draft) draft();
   } catch { /* the daemon may be restarting; the next tick will catch up */ }
+}
+
+/** Snapshot the open form's fields and focus; the returned function puts them back. */
+function keepDraft() {
+  const form = document.querySelector("[data-form]");
+  if (!form) return null;
+  const values = [...form.querySelectorAll("[data-f]")].map((el) => [el.dataset.f, el.type === "checkbox" ? el.checked : el.value]);
+  const focused = document.activeElement && form.contains(document.activeElement) ? document.activeElement.dataset.f : null;
+  return () => {
+    const again = document.querySelector("[data-form]");
+    if (!again) return;
+    for (const [field, value] of values) {
+      const el = again.querySelector('[data-f="' + field + '"]');
+      if (!el) continue;
+      if (el.type === "checkbox") el.checked = value; else el.value = value;
+    }
+    if (focused) again.querySelector('[data-f="' + focused + '"]')?.focus();
+  };
 }
 
 function formValues(node) {
