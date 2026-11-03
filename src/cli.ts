@@ -211,6 +211,11 @@ async function main(): Promise<number> {
         lock.release();
         process.exit(code);
       };
+      // Every agent shares this process. A promise somebody forgot to catch is a bug to log,
+      // not a reason to drop them all mid-task.
+      process.on("unhandledRejection", (reason) => {
+        console.error(`browser-personas: unhandled rejection (kept running): ${reason instanceof Error ? reason.stack : String(reason)}`);
+      });
       process.on("SIGINT", () => void shutdown());
       process.on("SIGTERM", () => void shutdown());
       await daemon.start();

@@ -1426,14 +1426,16 @@ export class BrowserPersonasDaemon {
 
     for (const { ownerId, targetIds } of this.registry.expiredGraceTargets(now)) {
       for (const targetId of targetIds) {
-        void this.#callUpstream("Target.closeTarget", { targetId });
+        // Some targets cannot be closed ("Specified target doesn't support closing"), and an
+        // uncaught refusal here took the whole daemon down on 11/2.
+        void this.#callUpstream("Target.closeTarget", { targetId }).catch(() => undefined);
         this.registry.removeTarget(targetId);
       }
       this.registry.forgetOwner(ownerId);
     }
 
     for (const targetId of this.registry.idleTargets(now)) {
-      void this.#callUpstream("Target.closeTarget", { targetId });
+      void this.#callUpstream("Target.closeTarget", { targetId }).catch(() => undefined);
       this.registry.removeTarget(targetId);
     }
 
