@@ -328,6 +328,7 @@ function personaCard(p) {
     login.finished ? '<b>Saved.</b> ' + (login.cookiesSaved || 0) + ' cookies kept.' :
     login.plain && !login.signedIn ? '<b>Signing in to ' + esc(login.url) + ' in a plain window.</b> It closes by itself once you are in' + (login.probeUrl ? ' (on ' + esc(login.probeUrl) + ')' : '') + '. If it does not, quit that Chrome (\u2318Q, not the red button).' :
     login.plain ? '<b>Window closed — reading the session…</b>' :
+    login.probeBlind ? '<b>Signing in to ' + esc(login.url) + '.</b> ' + esc(login.probeUrl || "This site") + ' answers the same signed in or out, so this cannot tell when you are in. Sign in, then press Save (or close the tab).' :
     !login.signedIn ? '<b>Signing in to ' + esc(login.url) + '…</b> finish in the browser window that opened.' :
     login.autoFinish ? '<b>Signed in' + (login.identity ? ' as ' + esc(login.identity) : "") + ' — saving…</b>' :
     '<b>Signed in.</b> Save when you are done in that window.';
@@ -338,7 +339,7 @@ function personaCard(p) {
       (login.identity && !login.signedIn ? '<div class="url">signing in as <b>' + esc(login.identity) + '</b></div>' : "") +
       (login.probeStatus !== null ? '<div class="url">' + esc(login.probeUrl || "") + ' &rarr; ' + login.probeStatus + '</div>' : "") +
       '<div class="row">' +
-      (login.signedIn && !login.autoFinish
+      ((login.signedIn || login.probeBlind) && !login.autoFinish
         ? '<button class="primary" data-act="finish" data-name="' + esc(p.name) + '">Save this login</button>'
         : "") +
       (login.autoFinish && !login.signedIn && !login.plain

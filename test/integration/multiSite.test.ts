@@ -261,6 +261,8 @@ describe("saving a login by itself", () => {
           // The app has finished loading; these tests are about the probe's answer.
           if (expr.includes("getEntriesByType")) return { result: { value: { ready: true, ok: 1, denied: 0, quietMs: 5_000 } } };
           if (expr.includes("querySelectorAll")) return { result: { value: null } };
+          // The check against a path that cannot exist: this app answers it with a 404.
+          if (expr.includes("__browser-personas-")) return { result: { value: false } };
           if (expr.includes("fetch(")) return { result: { value: answers[Math.min(at++, answers.length - 1)] } };
         }
         return {};

@@ -268,6 +268,13 @@ browser waiting for a click nobody is going to make.
 Press **Do not save automatically** if you want to keep using that window first; the Save
 button comes back.
 
+Some sites cannot be checked this way. A single-page app's server answers every path with
+the same page, signed in or not, so a probe such as `/payments` says 200 before anyone has
+typed a thing. The watcher notices — it asks for a path that cannot exist too, and if that
+comes back the same, the probe is ignored — and waits for you instead: sign in, then press
+Save in the console, or close the sign-in tab. A page still showing a password field never
+counts as signed in either way.
+
 ## The console
 
 ```bash
@@ -437,7 +444,7 @@ you, the same as it can read Chrome's. The isolation here is between well-behave
 
 ## Status
 
-v0.17: one chrome-devtools entry, identity chosen at runtime with `use_persona`;
+v0.18: one chrome-devtools entry, identity chosen at runtime with `use_persona`;
 personas edited, cloned and signed in from the agent's side; transparent mode over your
 own chrome-devtools-mcp; personas that hold several websites and survive any login
 method, Google's included, through a plain window that opens already signed in to the rest and closes by itself; the console; headless as a saved

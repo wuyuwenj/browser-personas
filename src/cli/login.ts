@@ -75,6 +75,7 @@ export async function loginPersona(
 
   const deadline = Date.now() + (options.timeoutMs ?? 10 * 60_000);
   let announced = false;
+  let blindSaid = false;
   try {
     while (Date.now() < deadline) {
       const state = await session.state();
@@ -92,6 +93,11 @@ export async function loginPersona(
         say("This sign-in goes through Google, which refuses that window. A plain one opened instead:");
         say("sign in there again; it closes by itself once you are in (or quit it with ⌘Q).");
         continue;
+      }
+      if (state.probeBlind && !blindSaid) {
+        blindSaid = true;
+        say(`${probe} answers the same whether you are signed in or not, so this cannot tell when you are in.`);
+        say("Sign in, wait for the app to load, then close the tab; that saves it.");
       }
       if (state.identity && !announced) {
         announced = true;

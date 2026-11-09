@@ -56,6 +56,12 @@ export type LoginState = {
    * Whoever drives the session closes it and opens a plain one instead.
    */
   needsPlain: boolean;
+  /**
+   * The probe answers 2xx for any path, signed in or not — a single-page app's server does
+   * that — so it cannot tell when the person is in. The session then waits for the person:
+   * closing the tab, or Finish.
+   */
+  probeBlind: boolean;
 };
 
 export type LoginSessionOptions = {
@@ -160,6 +166,10 @@ export class LoginSession {
   #stable = 0;
   #confirmedByApp = false;
   #autoFinish = true;
+  /** Null until the probe first answers 2xx and is checked against a path that cannot exist. */
+  #probeBlind: boolean | null = null;
+  /** The person closed the sign-in tab, which is how they say "done" once auto-finish is off. */
+  #tabClosed = false;
   #finishing: Promise<number> | null = null;
 
   private constructor(options: LoginSessionOptions, chrome: LaunchedChrome | null, cdp: CdpClient | null) {
@@ -299,6 +309,7 @@ export class LoginSession {
         error: this.#error,
         plain: true,
         needsPlain: false,
+        probeBlind: false,
       };
     }
 
@@ -308,6 +319,8 @@ export class LoginSession {
         currentUrl = resolved;
         const origin = normalizeOrigin(currentUrl);
         if (/^https?:/.test(origin)) this.#visited.add(origin);
+      } else if (!this.#autoFinish && (await this.#noPagesLeft())) {
+        this.#tabClosed = true;
       }
 
       // Read before the probe, so a redirect away from the form does not lose it.
@@ -320,6 +333,16 @@ export class LoginSession {
         // application itself answers whether they are enough.
         probeStatus = await this.#evaluateStatus(probe);
         signedIn = probeStatus !== null && probeStatus >= 200 && probeStatus < 300;
+        if (signedIn && this.#probeBlind === null) {
+          // A page that cannot exist, asked the same way. If it is "fine" too, the server
+          // answers everything with the app's shell and the probe says nothing (Finix,
+          // 11/9: /payments answered 200 at once and the window closed before any sign-in).
+          // Only the same kind of answer counts: a JSON API probe beside an HTML catch-all
+          // still tells signed in from out.
+          this.#probeBlind = await this.#probeAnswersAnything(probe);
+          if (this.#probeBlind) this.#autoFinish = false;
+        }
+        if (this.#probeBlind) signedIn = false;
       } else {
         signedIn = this.#looksSignedInWithoutProbe(currentUrl);
       }
@@ -337,6 +360,8 @@ export class LoginSession {
         load = await this.#readAppLoad();
         signedIn = load !== null && appLoaded(load);
       }
+      // A page still asking for a password is a sign-in page, whatever its address says.
+      if (signedIn && (await this.#showsPasswordField())) signedIn = false;
       if (signedIn) this.#landedAt = currentUrl;
       this.#stable = signedIn ? this.#stable + 1 : 0;
       // With no probe, a page whose own API has answered 2xx is strong evidence; a page
@@ -360,7 +385,65 @@ export class LoginSession {
       error: this.#error,
       plain: this.#plain !== null,
       needsPlain: !this.#finished && this.#plain === null && isGoogleSignInPage(currentUrl),
+      probeBlind: this.#probeBlind === true,
     };
+  }
+
+  /** Whether a path that cannot exist answers 2xx with the same kind of body as the probe. */
+  async #probeAnswersAnything(probe: string): Promise<boolean> {
+    if (!this.#pageSession || !this.#cdp) return false;
+    const decoy = `/__browser-personas-${Date.now().toString(36)}`;
+    try {
+      const result = await this.#cdp.send(
+        "Runtime.evaluate",
+        {
+          expression: `Promise.all([${JSON.stringify(probe)}, ${JSON.stringify(decoy)}].map((u) =>
+              fetch(u, { credentials: "include", redirect: "follow" })
+                .then((r) => ({ ok: r.ok, type: (r.headers.get("content-type") || "").split(";")[0].trim() }))))
+            .then(([a, b]) => a.ok && b.ok && a.type === b.type)
+            .catch(() => false)`,
+          awaitPromise: true,
+          returnByValue: true,
+        },
+        this.#pageSession,
+        15_000,
+      );
+      return (result["result"] as { value?: unknown } | undefined)?.value === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** True when the browser is up and holds no web page: the person closed the sign-in tab. */
+  async #noPagesLeft(): Promise<boolean> {
+    if (!this.#cdp) return false;
+    try {
+      const all = await this.#cdp.send("Target.getTargets", {});
+      const pages = ((all["targetInfos"] as { type: string; url: string }[] | undefined) ?? []).filter(
+        (t) => t.type === "page" && /^https?:/.test(t.url),
+      );
+      return pages.length === 0;
+    } catch {
+      return false;
+    }
+  }
+
+  async #showsPasswordField(): Promise<boolean> {
+    if (!this.#pageSession || !this.#cdp) return false;
+    try {
+      const result = await this.#cdp.send(
+        "Runtime.evaluate",
+        {
+          expression: `[...document.querySelectorAll("input[type=password]")].some((e) => e.offsetParent !== null)`,
+          returnByValue: true,
+        },
+        this.#pageSession,
+        5_000,
+      );
+      return (result["result"] as { value?: unknown } | undefined)?.value === true;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -439,6 +522,7 @@ export class LoginSession {
   get settled(): boolean {
     // Nothing to watch in a plain window; the person quitting it is the whole signal.
     if (this.#plain) return !this.#finished && this.#plainExited;
+    if (!this.#finished && this.#tabClosed && this.#visited.size > 0) return true;
     const needed = this.#confirmedByApp ? LoginSession.STABLE_CHECKS : LoginSession.UNCONFIRMED_STABLE_CHECKS;
     return !this.#finished && this.#autoFinish && this.#stable >= needed;
   }
