@@ -53,7 +53,7 @@ describe("a login that keeps its token in web storage", () => {
   afterEach(async () => {
     await daemon?.stop();
     await new Promise<void>((resolve) => app.close(() => resolve()));
-    rmSync(root, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   const ws = (owner: string): string =>

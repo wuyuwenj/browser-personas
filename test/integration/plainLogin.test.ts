@@ -55,8 +55,8 @@ describe("a plain login", () => {
     chrome?.kill();
     await chrome?.exited();
     app.close();
-    rmSync(root, { recursive: true, force: true });
-    rmSync(profile, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   it("reads the session once the window has been quit, and keeps the jar's other sites", async () => {

@@ -32,7 +32,7 @@ describe("the daemon's Chrome goes away", () => {
 
   afterEach(async () => {
     await daemon.stop();
-    rmSync(profile, { recursive: true, force: true });
+    rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     lost.length = 0;
   });
 
