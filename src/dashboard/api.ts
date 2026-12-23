@@ -13,7 +13,7 @@ import {
 } from "../personas/manifest.js";
 import { deleteSecret, hasSecret, writeSecret } from "../personas/secrets.js";
 import type { LoginState } from "../personas/loginSession.js";
-import type { VerifyResult } from "../proxy/server.js";
+import type { LoginRequestResult, VerifyResult } from "../proxy/server.js";
 import type { DaemonStatus } from "../proxy/status.js";
 import { readSettings, writeSettings, type Settings } from "../settings.js";
 
@@ -39,8 +39,14 @@ export type ApiDeps = {
   vaultKey: () => Buffer;
   status: () => DaemonStatus;
   loginStates: () => Promise<LoginState[]>;
-  /** `origin` picks which of the persona's websites to sign in to. */
-  startLogin: (persona: string, origin?: string, plain?: boolean) => Promise<LoginState>;
+  /**
+   * `origin` picks which of the persona's websites to sign in to. `owner` is the agent
+   * asking, whose own tabs on that sign-in are put away first; the console sends none.
+   */
+  requestLogin: (
+    persona: string,
+    request: { origin?: string; plain?: boolean; owner?: string },
+  ) => Promise<LoginRequestResult>;
   finishLogin: (persona: string) => Promise<LoginState>;
   cancelLogin: (persona: string) => Promise<void>;
   autofillLogin: (persona: string) => Promise<boolean>;
@@ -213,7 +219,8 @@ export async function handleApi(
 
     if (method === "POST" && rest === "/login") {
       const origin = typeof body["origin"] === "string" ? body["origin"] : undefined;
-      return ok(await deps.startLogin(name, origin, body["plain"] === true));
+      const owner = typeof body["owner"] === "string" ? body["owner"] : undefined;
+      return ok(await deps.requestLogin(name, { origin, plain: body["plain"] === true, owner }));
     }
     if (method === "POST" && rest === "/login/autofill") return ok({ filled: await deps.autofillLogin(name) });
     if (method === "POST" && rest === "/login/hold") return ok({ held: deps.holdLogin(name) });

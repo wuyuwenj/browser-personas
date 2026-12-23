@@ -206,17 +206,29 @@ entry locked to one identity, for a session that should never be anything else.
 |---|---|
 | `use_persona` | browse as this identity from now on; says who else holds it |
 | `list_personas` | who each identity is, what it may reach, who is holding it, and any notes |
-| `verify_persona` | "am I still signed in?" — opens the probe page in that persona's context and says where the tab landed and what the app answered |
+| `verify_persona` | "am I still signed in?" — opens the probe page in that persona's context and says where the tab landed and what the app answered; never opens a sign-in window |
 | `note_persona` | leave a note for whoever uses it next; `ttl_hours` for anything about data state |
 | `add_persona` | register a new identity, usable at once (no restart); it still needs a login |
 | `remove_persona` | delete one and shred its jar; refused while an agent holds it |
 | `update_persona` | change scope (`add_origin` / `remove_origin`, `http://localhost:*` = any port), probe path or username; live for the next tab |
 | `clone_persona` | the same signed-in identity under a new name and origin, login copied — for the same app on another port |
-| `request_login` | open a sign-in window on this machine for a human; the session saves itself; reply carries the console link |
+| `request_login` | open a sign-in window on this machine for a human; the session saves itself; the agent's own tabs on that sign-in are closed first and named in the reply, which also carries the console link |
 
 There is also a `/personas` prompt that just prints the list. Browsing itself stays with
 chrome-devtools-mcp, untouched: the registry never re-exports its tools, so nobody pays
 for a doubled tool schema on every session.
+
+### One sign-in window
+
+When an agent asks a person to sign in, the person should see one window for it. The
+`request_login` window is the only one that saves the login, so before it opens, the
+asking agent's own tabs in that persona are closed if they are on one of its websites or
+on a sign-in page. A tab Chrome will not close is sent to `about:blank`, and one that will
+do neither is named so the agent can deal with it. Other agents' tabs are never touched.
+
+`verify_persona` never opens a window. It gives a slow page 15 seconds to load, waits for
+a sign-in that is still being saved, and says so when the window is still open. When the
+page does not load at all, the answer is "could not tell" rather than "not signed in".
 
 ### Sharing a login
 
@@ -444,7 +456,7 @@ you, the same as it can read Chrome's. The isolation here is between well-behave
 
 ## Status
 
-v0.18: one chrome-devtools entry, identity chosen at runtime with `use_persona`;
+v0.19: one chrome-devtools entry, identity chosen at runtime with `use_persona`;
 personas edited, cloned and signed in from the agent's side; transparent mode over your
 own chrome-devtools-mcp; personas that hold several websites and survive any login
 method, Google's included, through a plain window that opens already signed in to the rest and closes by itself; the console; headless as a saved

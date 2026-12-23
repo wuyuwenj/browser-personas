@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { addPersona, clonePersona, requestLogin, updatePersona, verifyPersona, type RegistryDeps } from "../../src/mcp/registryTools.js";
+import type { VerifyResult } from "../../src/proxy/server.js";
 import { allowedOrigins, jarPath, loadManifest, saveManifest } from "../../src/personas/manifest.js";
 import { checkOrigin } from "../../src/personas/policy.js";
 
@@ -104,6 +105,8 @@ describe("editing personas through the registry tools", () => {
           landedAt: "https://accounts.google.com/signin",
           signedIn: false,
           reason: "the tab was sent to https://accounts.google.com",
+          inconclusive: false,
+          loginOpen: false,
         }),
       },
       "jlo",
@@ -111,6 +114,52 @@ describe("editing personas through the registry tools", () => {
     expect(result.content[0]!.text).toContain("is NOT signed in");
     expect(result.content[0]!.text).toContain("sent to https://accounts.google.com");
     expect(result.content[0]!.text).toContain('request_login("jlo")');
+  });
+
+  it("verify_persona sends nobody to a sign-in window when one is open, or when it could not tell", async () => {
+    const answer = async (over: Partial<VerifyResult>) =>
+      (
+        await verifyPersona(
+          {
+            ...deps,
+            verify: async () => ({
+              status: null, url: "http://localhost:3009/admin", landedAt: null, signedIn: false,
+              reason: "the page did not load", inconclusive: false, loginOpen: false, ...over,
+            }),
+          },
+          "jlo",
+        )
+      ).content[0]!.text;
+    const open = await answer({ loginOpen: true });
+    expect(open).toContain("still open");
+    expect(open).toContain("Do not call request_login again");
+    const unsure = await answer({ inconclusive: true });
+    expect(unsure).toContain("Could not tell");
+    expect(unsure).not.toContain("NOT signed in");
+    expect(unsure).not.toContain("request_login");
+  });
+
+  it("request_login says what became of the caller's own tabs, without their query strings", async () => {
+    const reply = await requestLogin(
+      {
+        ...deps,
+        startLogin: async () =>
+          ({
+            persona: "jlo",
+            clearedTabs: [
+              { url: "http://localhost:3009/login?code=s3cret", outcome: "closed" },
+              { url: "http://localhost:3009/a", outcome: "blanked" },
+              { url: "http://localhost:3009/b", outcome: "left" },
+            ],
+          }) as never,
+      },
+      "jlo",
+    );
+    const body = reply.content[0]!.text;
+    expect(body).toContain("Closed your own tab first, so the person sees one sign-in window: http://localhost:3009/login.");
+    expect(body).not.toContain("s3cret");
+    expect(body).toMatch(/would not close http:\/\/localhost:3009\/a,.*about:blank/);
+    expect(body).toMatch(/CLOSE THIS YOURSELF NOW: your tab on http:\/\/localhost:3009\/b/);
   });
 
   it("request_login opens the persona's first website unless told which, and hands back the console link", async () => {

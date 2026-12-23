@@ -181,6 +181,7 @@ export class OwnershipRegistry {
     if (existing) {
       existing.url = info.url;
       existing.type = info.type;
+      existing.browserContextId ??= info.browserContextId;
       existing.lastActivity = now;
       return existing;
     }
