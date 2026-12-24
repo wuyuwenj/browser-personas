@@ -127,7 +127,11 @@ describe("one sign-in window", () => {
       harness = await startPersonaHarness([{ name: "k", accounts: [{ origin, probe: "/me" }] }]);
       vi.spyOn(LoginSession, "start").mockResolvedValue(fakeWindow() as never);
       await harness.daemon.startLogin("k");
-      expect(await harness.daemon.verifyPersona("k")).toMatchObject({ signedIn: false, loginOpen: true });
+      expect(await harness.daemon.verifyPersona("k")).toMatchObject({
+        signedIn: false,
+        loginOpen: true,
+        reason: expect.stringContaining("Do not call request_login again"),
+      });
       await harness.daemon.cancelLogin("k");
       expect(await harness.daemon.verifyPersona("k")).toMatchObject({ signedIn: false, loginOpen: false });
     });
@@ -162,6 +166,12 @@ describe("one sign-in window", () => {
       await Promise.all([harness.daemon.startLogin("k"), harness.daemon.startLogin("k")]);
       expect(sessions.map((s) => s.closed)).toEqual([true, false]);
     });
+  });
+
+  it("never hides an agent that names itself like a check", async () => {
+    harness = await startPersonaHarness([{ name: "k", accounts: [{ origin }] }]);
+    await connect("__verify:me", "k");
+    expect(harness.daemon.status().personas.find((p) => p.name === "k")?.holders.map((h) => h.owner)).toEqual(["__verify:me"]);
   });
 
   describe("request_login", () => {

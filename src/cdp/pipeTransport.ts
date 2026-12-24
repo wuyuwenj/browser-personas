@@ -20,8 +20,10 @@ export class PipeTransport extends EventEmitter {
     this.#write = write;
     read.on("data", (chunk: Buffer) => this.#onChunk(chunk));
     read.on("close", () => this.#onClose());
-    read.on("error", (err) => this.emit("error", err));
-    write.on("error", (err) => this.emit("error", err));
+    // A pipe that breaks is a Chrome that has gone, whichever way it is noticed first. Emitted
+    // as "error" with nobody listening, a reset from a killed Chrome took the process down.
+    read.on("error", () => this.#onClose());
+    write.on("error", () => this.#onClose());
   }
 
   #onChunk(chunk: Buffer): void {

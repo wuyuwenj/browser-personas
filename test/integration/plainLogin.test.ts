@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createServer, type Server } from "node:http";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { launchChrome, type LaunchedChrome } from "../../src/chrome/launch.js";
+import { launchChrome, removeProfile, type LaunchedChrome } from "../../src/chrome/launch.js";
 import { CdpClient } from "../../src/cdp/client.js";
 import { LoginSession, seedProfile } from "../../src/personas/loginSession.js";
 import { jarPath, loadManifest, saveManifest } from "../../src/personas/manifest.js";
@@ -55,8 +55,8 @@ describe("a plain login", () => {
     chrome?.kill();
     await chrome?.exited();
     app.close();
-    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-    rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    await removeProfile(root);
+    await removeProfile(profile);
   });
 
   it("reads the session once the window has been quit, and keeps the jar's other sites", async () => {

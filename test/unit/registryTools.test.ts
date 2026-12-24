@@ -130,9 +130,9 @@ describe("editing personas through the registry tools", () => {
           "jlo",
         )
       ).content[0]!.text;
-    const open = await answer({ loginOpen: true });
-    expect(open).toContain("still open");
-    expect(open).toContain("Do not call request_login again");
+    const open = await answer({ loginOpen: true, reason: "its sign-in window is still open" });
+    expect(open).toContain("not signed in yet: its sign-in window is still open");
+    expect(open).not.toContain("request_login");
     const unsure = await answer({ inconclusive: true });
     expect(unsure).toContain("Could not tell");
     expect(unsure).not.toContain("NOT signed in");

@@ -127,9 +127,8 @@ export async function verifyPersona(deps: RegistryDeps, name: string): Promise<T
   }
   if (result.loginOpen) {
     return text(
-      `Persona "${name}" is not signed in yet: its sign-in window is still open on this machine, and the session is ` +
-        `saved only once that window closes (this check: ${result.reason ?? "unknown"}). Wait for the person to finish, ` +
-        `then call verify_persona("${name}") again. Do not call request_login again; it would replace the window they are using.`,
+      `Persona "${name}" is not signed in yet: ${result.reason ?? "its sign-in window is still open"}. ` +
+        `Then call verify_persona("${name}") again.`,
     );
   }
   if (result.inconclusive) {

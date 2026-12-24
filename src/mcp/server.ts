@@ -252,6 +252,9 @@ export async function startRegistry(options: RegistryOptions): Promise<void> {
         method: "POST",
         // The owner is what lets the daemon tell this agent's tabs from everyone else's.
         body: { owner: options.owner, ...(origin ? { origin } : {}), ...(plain ? { plain: true } : {}) },
+        // Closing tabs, filling the profile and starting Chrome all come before the reply, and
+        // giving up early would call a daemon down that is about to open the window.
+        timeoutMs: 60_000,
       });
       if (!res) return null;
       const json = (await res.json()) as LoginRequestResult & { error?: string };

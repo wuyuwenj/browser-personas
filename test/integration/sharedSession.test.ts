@@ -116,12 +116,13 @@ describe("several sub-agents sharing one signed-in persona", () => {
       ["exec", "--port", String(harness.daemon.port), "--owner", name, "--persona", "shared"],
       { entry: CLI },
     );
+    const agent: SubAgent = { name, mcp, pageArg: () => ({}) };
+    agents.push(agent);
     // chrome-devtools-mcp 1.7 takes no pageId on these tools and acts on the selected page,
     // which is the only one each agent here has.
     const { tools } = (await mcp.request("tools/list", {})) as { tools: { name: string; inputSchema: { properties?: object } }[] };
     const takesPageId = "pageId" in (tools.find((t) => t.name === "evaluate_script")?.inputSchema.properties ?? {});
-    const agent = { name, mcp, pageArg: (pageId: number) => (takesPageId ? { pageId } : {}) };
-    agents.push(agent);
+    agent.pageArg = (pageId) => (takesPageId ? { pageId } : {});
     return agent;
   }
 

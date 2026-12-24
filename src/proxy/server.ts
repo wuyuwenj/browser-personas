@@ -97,10 +97,6 @@ export type ClearedTab = { url: string; outcome: "closed" | "blanked" | "left" }
 
 export type LoginRequestResult = LoginState & { clearedTabs: ClearedTab[] };
 
-/** Prefix of the owners the proxy makes for its own checks. No client is behind them. */
-const CHECK_OWNER = "__verify";
-const isCheckOwner = (ownerId: OwnerId | null): boolean => ownerId !== null && ownerId.startsWith(CHECK_OWNER);
-
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 function within<T>(ms: number, work: Promise<T>): Promise<T> {
@@ -148,6 +144,14 @@ export class BrowserPersonasDaemon {
   #opening = new Map<string, Promise<LoginState>>();
   /** Finished logins being written and loaded. */
   #saving = new Map<string, Promise<LoginState>>();
+  /**
+   * The owners made for the proxy's own checks, with no client behind them. Kept by id
+   * rather than told by name, so an agent cannot hide itself by choosing a similar one.
+   */
+  #checkOwners = new Set<OwnerId>();
+  #isCheckOwner(ownerId: OwnerId | null): boolean {
+    return ownerId !== null && this.#checkOwners.has(ownerId);
+  }
   /** The last page outside Google's sign-in that each tab was on: where to come back to. */
   #lastAppUrl = new Map<string, string>();
   /** The Google URL each tab was last handed off at, so one sign-in opens one window. */
@@ -415,6 +419,9 @@ export class BrowserPersonasDaemon {
 
   async #openLogin(persona: string, origin: string | undefined, plain: boolean, startUrl?: string): Promise<LoginState> {
     await this.#logins.get(persona)?.close().catch(() => undefined);
+    // A finished login still being loaded comes first, or finishing this one would be answered
+    // with that one's result.
+    await this.#saving.get(persona)?.catch(() => undefined);
     const { manifest, account } = this.#loginAccount(persona, origin);
     const password = readSecret(this.#personasDir, persona, vaultKey(this.#configDir));
     // A site that signs in through Google gets the plain window from the start; the watched
@@ -497,7 +504,15 @@ export class BrowserPersonasDaemon {
       await this.#loginSaved(persona);
       result = await this.#check(persona, account.origin, url);
     }
-    return { ...result, loginOpen: this.#logins.has(persona) || this.#opening.has(persona) };
+    const loginOpen = this.#logins.has(persona) || this.#opening.has(persona);
+    if (loginOpen && !result.signedIn) {
+      // In the reason itself, so an agent whose registry predates `loginOpen` reads it too.
+      result.reason =
+        `its sign-in window is still open on this machine, and the session is saved only once that closes ` +
+        `(this check: ${result.reason ?? "unknown"}). Wait for the person to finish. Do not call request_login ` +
+        `again; it would replace the window they are using`;
+    }
+    return { ...result, loginOpen };
   }
 
   /** Wait for a login the person has finished to be saved and loaded. One still open is not waited for. */
@@ -521,7 +536,8 @@ export class BrowserPersonasDaemon {
     // client's list_pages. One owner per check, because an owner carries a persona: shared,
     // the last check to start put its persona's fence on the others' tabs, and the first to
     // finish took their ownership away.
-    const owner = `${CHECK_OWNER}:${randomUUID().slice(0, 8)}`;
+    const owner = `__verify:${randomUUID()}`;
+    this.#checkOwners.add(owner);
     let targetId: string | null = null;
     try {
       const ctx = await this.#personas.ensure(persona).catch(() => undefined);
@@ -591,6 +607,7 @@ export class BrowserPersonasDaemon {
         this.registry.removeTarget(targetId);
       }
       this.registry.forgetOwner(owner);
+      this.#checkOwners.delete(owner);
     }
   }
 
@@ -608,10 +625,17 @@ export class BrowserPersonasDaemon {
     });
     const result = await within(20_000, created).catch((err: unknown) => {
       gaveUp = true;
+      // Chrome may still answer; nobody else would ever close that tab.
+      void created
+        .then((late) => this.#callUpstream("Target.closeTarget", { targetId: late["targetId"] }))
+        .catch(() => undefined);
       throw err;
     });
     const targetId = typeof result["targetId"] === "string" ? (result["targetId"] as string) : null;
-    if (targetId) this.registry.claim(targetId, owner, this.#now());
+    if (targetId) {
+      this.registry.claim(targetId, owner, this.#now());
+      for (const held of this.registry.releaseHeld(targetId)) this.#deliver(owner, held);
+    }
     return targetId;
   }
 
@@ -680,7 +704,7 @@ export class BrowserPersonasDaemon {
     const sharedWith = this.registry
       .holdersOf(persona)
       .map((o) => o.id)
-      .filter((id) => id !== ownerId && !isCheckOwner(id));
+      .filter((id) => id !== ownerId && !this.#isCheckOwner(id));
     return { ok: true, persona, previous, sharedWith };
   }
 
@@ -710,7 +734,7 @@ export class BrowserPersonasDaemon {
     if (!session) throw new Error(`No login in progress for "${persona}".`);
     await session.finish();
     const state = await session.state();
-    this.#logins.delete(persona);
+    if (this.#logins.get(persona) === session) this.#logins.delete(persona);
     // The daemon's own context picks up the new jar without a restart.
     await this.#personas.ensure(persona).catch(() => undefined);
     await this.#personas.restore(persona).catch(() => undefined);
@@ -1003,7 +1027,7 @@ export class BrowserPersonasDaemon {
     // window Google will accept for the person at the keyboard; that window is unfenced,
     // and the Google origin it passes through is learned for next time.
     // Never for a check: nobody asked for a window, and landing on Google is its answer.
-    if (isNavigation && persona && !isCheckOwner(ownerId) && (isGoogleSignInPage(url) || (!verdict.allowed && isGoogleAccountsUrl(url)))) {
+    if (isNavigation && persona && !this.#isCheckOwner(ownerId) && (isGoogleSignInPage(url) || (!verdict.allowed && isGoogleAccountsUrl(url)))) {
       const targetId = this.registry.targetOfSession(sessionId);
       if (targetId) this.#handedOff.set(targetId, url);
       void this.#handOffGoogle(persona, targetId).then((handOff) => {
@@ -1078,7 +1102,7 @@ export class BrowserPersonasDaemon {
    * and the interceptor answers that one.
    */
   #noticePageUrl(targetId: string, url: string, ownerId: OwnerId | null): void {
-    if (!/^https?:/.test(url) || isCheckOwner(ownerId)) return;
+    if (!/^https?:/.test(url) || this.#isCheckOwner(ownerId)) return;
     if (!isGoogleSignInPage(url)) {
       if (new URL(url).hostname !== "accounts.google.com") this.#lastAppUrl.set(targetId, url);
       this.#handedOff.delete(targetId);
@@ -1126,7 +1150,9 @@ export class BrowserPersonasDaemon {
           method === "Target.targetCreated" &&
           record.ownerId === null &&
           this.#creatingOwner !== null &&
-          (type === "tab" || type === "page")
+          // A check knows its page by the id Chrome answers with, so it takes only the wrapper:
+          // a page a person opens at that moment must not get the check's fence.
+          (type === "tab" || (type === "page" && !this.#isCheckOwner(this.#creatingOwner)))
         ) {
           this.registry.claim(targetId, this.#creatingOwner, now);
           for (const held of this.registry.releaseHeld(targetId)) {
@@ -1230,7 +1256,7 @@ export class BrowserPersonasDaemon {
       }
       // An agent's client resumes a tab that starts paused. A check has no client, and its
       // tab would stay on about:blank.
-      if (isCheckOwner(ownerId) && params["waitingForDebugger"] === true && typeof sessionId === "string") {
+      if (this.#isCheckOwner(ownerId) && params["waitingForDebugger"] === true && typeof sessionId === "string") {
         this.#sendUpstreamOnSession("Runtime.runIfWaitingForDebugger", sessionId);
       }
     }
@@ -1554,7 +1580,7 @@ export class BrowserPersonasDaemon {
       ...this.#personas.names(),
       ...this.registry.owners().map((o) => o.persona),
     ]);
-    const visibleOwners = this.registry.owners().filter((o) => !isCheckOwner(o.id));
+    const visibleOwners = this.registry.owners().filter((o) => !this.#isCheckOwner(o.id));
     return {
       port: this.port,
       headless: this.#headless,
@@ -1576,7 +1602,7 @@ export class BrowserPersonasDaemon {
             probe: a.probe,
           })),
           leaseHolder: this.#personas.leaseHolder(name),
-          holders: this.registry.holdersOf(name).filter((o) => !isCheckOwner(o.id)).map((o) => ({
+          holders: this.registry.holdersOf(name).filter((o) => !this.#isCheckOwner(o.id)).map((o) => ({
             owner: o.id,
             tabs: this.registry.pageCount(o.id),
             since: new Date(o.connectedAt).toISOString(),
