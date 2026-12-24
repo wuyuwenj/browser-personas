@@ -233,7 +233,9 @@ export class BrowserPersonasDaemon {
     // The proxy keeps its own view of every target, independent of what any client asks
     // for. Without this a human's pre-existing tabs would be invisible to the registry
     // and the first agent to connect would inherit them.
-    await this.#callUpstream("Target.setDiscoverTargets", { discover: true });
+    // It is also the first thing Chrome is asked, so its deadline covers Chrome starting up,
+    // which on a cold or busy machine takes longer than any later answer should.
+    await this.#callUpstream("Target.setDiscoverTargets", { discover: true }, undefined, 45_000);
 
     // Only the personas in use get a context: the ones live before a relaunch, and the
     // ones connected agents are on. Creating every persona up front loaded fifteen logins
