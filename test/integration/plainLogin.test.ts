@@ -23,12 +23,15 @@ describe("a plain login", () => {
   let profile: string;
   let app: Server;
   let origin: string;
+  /** How long the home page takes to answer. */
+  let slowMs = 0;
   let chrome: LaunchedChrome | null = null;
 
   beforeEach(async () => {
     root = mkdtempSync(join(tmpdir(), "bp-plain-"));
     profile = mkdtempSync(join(tmpdir(), "bp-plain-profile-"));
-    app = createServer((req, res) => {
+    slowMs = 0;
+    app = createServer(async (req, res) => {
       if (req.url === "/blank") {
         res.writeHead(200, { "content-type": "text/html" });
         res.end("<!doctype html><title>blank</title>");
@@ -39,6 +42,7 @@ describe("a plain login", () => {
         res.end("{}");
         return;
       }
+      if (slowMs > 0) await new Promise((r) => setTimeout(r, slowMs));
       res.writeHead(200, {
         "content-type": "text/html",
         // One session cookie and one persistent: the session one is the interesting case,
@@ -120,7 +124,8 @@ describe("a plain login", () => {
     expect(manifest?.auth_origins ?? []).toEqual([]);
   }, 60_000);
 
-  it("opens the window already signed in to the jar's sites, session cookies and storage too", async () => {
+  it.each([0, 800])("opens the window already signed in to the jar's sites, session cookies and storage too (site takes %i ms)", async (ms) => {
+    slowMs = ms;
     await seedProfile(
       profile,
       [

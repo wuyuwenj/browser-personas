@@ -65,10 +65,23 @@ async function inTabOn(
     const attached = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
     const sessionId = typeof attached["sessionId"] === "string" ? (attached["sessionId"] as string) : null;
     if (!sessionId) return null;
-    // The document has to exist before its storage does.
-    await cdp
-      .send("Runtime.evaluate", { expression: "new Promise(r => setTimeout(r, 250))", awaitPromise: true }, sessionId, 10_000)
-      .catch(() => undefined);
+    // The document has to exist before its storage does, and a new tab is about:blank until
+    // the site answers. A fixed pause here lost a slow site's storage, and let the cookies
+    // its page sets land on top of the ones being restored.
+    for (const deadline = Date.now() + 10_000; Date.now() < deadline; ) {
+      const at = await cdp
+        .send(
+          "Runtime.evaluate",
+          { expression: 'location.href !== "about:blank" && document.readyState !== "loading"', returnByValue: true },
+          sessionId,
+          10_000,
+        )
+        .catch(() => null);
+      if ((at?.["result"] as { value?: unknown } | undefined)?.value === true) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    // Then a moment for the page's own scripts, which may write storage as they start.
+    await new Promise((r) => setTimeout(r, 250));
     const result = await cdp.send(
       "Runtime.evaluate",
       { expression, returnByValue: true },
