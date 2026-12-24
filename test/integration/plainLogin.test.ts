@@ -149,12 +149,19 @@ describe("a plain login", () => {
       if (!page) await new Promise((r) => setTimeout(r, 250));
     }
     const attached = await cdp.send("Target.attachToTarget", { targetId: page!.targetId, flatten: true });
-    const read = await cdp.send(
-      "Runtime.evaluate",
-      { expression: 'localStorage.getItem("token")', returnByValue: true },
-      attached["sessionId"] as string,
-    );
-    expect((read["result"] as { value: unknown }).value).toBe("t0");
+    // Chrome lists the tab under its address before the page is there; reading storage from
+    // the blank document it still holds throws, which comes back as no value at all.
+    let token: unknown;
+    for (let i = 0; i < 40 && token === undefined; i++) {
+      const read = await cdp.send(
+        "Runtime.evaluate",
+        { expression: 'localStorage.getItem("token")', returnByValue: true },
+        attached["sessionId"] as string,
+      );
+      token = (read["result"] as { value?: unknown }).value;
+      if (token === undefined) await new Promise((r) => setTimeout(r, 100));
+    }
+    expect(token).toBe("t0");
   }, 60_000);
 
   it("quits the window by itself once the person reaches the signed-in page, and saves", async () => {
