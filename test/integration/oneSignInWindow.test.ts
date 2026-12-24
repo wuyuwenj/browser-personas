@@ -155,6 +155,24 @@ describe("one sign-in window", () => {
       expect(await check).toMatchObject({ signedIn: true, loginOpen: false });
     });
 
+    it("finishes a newer window itself, not with the result of the one it replaced", async () => {
+      harness = await startPersonaHarness([{ name: "k", accounts: [{ origin, probe: "/me" }] }]);
+      const [first, second] = [fakeWindow(1_000), fakeWindow()];
+      const finishSecond = vi.spyOn(second, "finish");
+      // The second takes a moment to open, and the first starts saving meanwhile.
+      vi.spyOn(LoginSession, "start")
+        .mockResolvedValueOnce(first as never)
+        .mockImplementationOnce(() => new Promise((r) => setTimeout(() => r(second as never), 300)));
+      await harness.daemon.startLogin("k");
+      const opening = harness.daemon.startLogin("k");
+      await new Promise((r) => setTimeout(r, 100));
+      const saving = harness.daemon.finishLogin("k");
+      await opening;
+      await harness.daemon.finishLogin("k");
+      expect(finishSecond).toHaveBeenCalledOnce();
+      await saving;
+    });
+
     it("opens one window at a time when two sign-ins for a persona start together", async () => {
       harness = await startPersonaHarness([{ name: "k", accounts: [{ origin, probe: "/me" }] }]);
       const sessions: ReturnType<typeof fakeWindow>[] = [];

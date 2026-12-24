@@ -143,7 +143,7 @@ export class BrowserPersonasDaemon {
   /** Sign-in windows on their way up, which takes seconds: the jar goes into them first. */
   #opening = new Map<string, Promise<LoginState>>();
   /** Finished logins being written and loaded. */
-  #saving = new Map<string, Promise<LoginState>>();
+  #saving = new Map<string, { session: LoginSession | undefined; run: Promise<LoginState> }>();
   /**
    * The owners made for the proxy's own checks, with no client behind them. Kept by id
    * rather than told by name, so an agent cannot hide itself by choosing a similar one.
@@ -421,7 +421,7 @@ export class BrowserPersonasDaemon {
     await this.#logins.get(persona)?.close().catch(() => undefined);
     // A finished login still being loaded comes first, or finishing this one would be answered
     // with that one's result.
-    await this.#saving.get(persona)?.catch(() => undefined);
+    await this.#saving.get(persona)?.run.catch(() => undefined);
     const { manifest, account } = this.#loginAccount(persona, origin);
     const password = readSecret(this.#personasDir, persona, vaultKey(this.#configDir));
     // A site that signs in through Google gets the plain window from the start; the watched
@@ -722,10 +722,14 @@ export class BrowserPersonasDaemon {
 
   /** Save a login and load it. A second caller while that runs waits for the same one. */
   finishLogin(persona: string): Promise<LoginState> {
+    const session = this.#logins.get(persona);
     const saving = this.#saving.get(persona);
-    if (saving) return saving;
-    const run = this.#finishLogin(persona).finally(() => this.#saving.delete(persona));
-    this.#saving.set(persona, run);
+    // Only the same login's save: a newer window for this persona has its own to do.
+    if (saving && (!session || saving.session === session)) return saving.run;
+    const run = this.#finishLogin(persona).finally(() => {
+      if (this.#saving.get(persona)?.run === run) this.#saving.delete(persona);
+    });
+    this.#saving.set(persona, { session, run });
     return run;
   }
 
