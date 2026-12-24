@@ -1,5 +1,6 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { PipeTransport } from "../cdp/pipeTransport.js";
 
 const MAC_CHANNELS = [
@@ -22,6 +23,27 @@ export function findChrome(explicit?: string): string {
     );
   }
   return found;
+}
+
+/**
+ * Delete a Chrome profile whose browser has exited.
+ *
+ * Chrome's helpers can outlive it and keep writing, so the delete is retried — without
+ * blocking, since the daemon serves every agent from the same thread. One that still fails
+ * is a warning, not an error: a login already saved must not read as failed over it.
+ */
+export async function removeProfile(dir: string): Promise<void> {
+  try {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  } catch (err) {
+    let left = "";
+    try {
+      left = readdirSync(dir, { recursive: true }).slice(0, 10).join(", ");
+    } catch {
+      /* gone after all */
+    }
+    console.error(`could not delete the Chrome profile ${dir}: ${err instanceof Error ? err.message : String(err)}; left: ${left}`);
+  }
 }
 
 export type LaunchOptions = {

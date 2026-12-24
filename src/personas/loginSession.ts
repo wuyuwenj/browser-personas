@@ -1,7 +1,7 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { launchChrome, launchPlainChrome, type LaunchedChrome, type PlainChrome } from "../chrome/launch.js";
+import { launchChrome, launchPlainChrome, removeProfile, type LaunchedChrome, type PlainChrome } from "../chrome/launch.js";
 import { CdpClient } from "../cdp/client.js";
 import {
   findAccount,
@@ -816,7 +816,7 @@ export class LoginSession {
     this.#chrome?.kill();
     await this.#chrome?.exited();
     const profile = (this as { profileDir?: string }).profileDir;
-    if (profile) rmSync(profile, { recursive: true, force: true });
+    if (profile) await removeProfile(profile);
   }
 }
 

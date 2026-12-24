@@ -13,9 +13,9 @@ import { renderConsole } from "../dashboard/render.js";
 import { checkConsoleRequest, loadOrCreateToken } from "../dashboard/guards.js";
 import { handleApi } from "../dashboard/api.js";
 import { LoginSession, type LoginState } from "../personas/loginSession.js";
-import { googleSignInPage, isGoogleAccountsUrl, isGoogleSignInPage, signsInThroughGoogle, type HandOff } from "../personas/google.js";
+import { googleSignInPage, isGoogleAccountsUrl, isGoogleSignInPage, isSignInPage, signsInThroughGoogle, type HandOff } from "../personas/google.js";
 import { readSecret } from "../personas/secrets.js";
-import { findAccount, loadManifest, normalizeOrigin } from "../personas/manifest.js";
+import { allowedOrigins, findAccount, loadManifest, normalizeOrigin, originAllowed } from "../personas/manifest.js";
 import { vaultKey } from "../personas/vault.js";
 import type { DaemonStatus } from "./status.js";
 import {
@@ -86,7 +86,25 @@ export type VerifyResult = {
   landedAt: string | null;
   signedIn: boolean;
   reason: string | null;
+  /** The check could not tell: the page never loaded, or never answered. Not a sign-out. */
+  inconclusive: boolean;
+  /** A sign-in window for this persona is open, so its session is not saved yet. */
+  loginOpen: boolean;
 };
+
+/** One of the asking agent's own tabs, and what was done with it before the window opened. */
+export type ClearedTab = { url: string; outcome: "closed" | "blanked" | "left" };
+
+export type LoginRequestResult = LoginState & { clearedTabs: ClearedTab[] };
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+function within<T>(ms: number, work: Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`timed out after ${ms / 1000}s`)), ms);
+    work.then(resolve, reject).finally(() => clearTimeout(timer));
+  });
+}
 
 export class BrowserPersonasDaemon {
   readonly registry: OwnershipRegistry;
@@ -122,6 +140,18 @@ export class BrowserPersonasDaemon {
   #personas: PersonaManager;
   #consoleToken: string;
   #logins = new Map<string, LoginSession>();
+  /** Sign-in windows on their way up, which takes seconds: the jar goes into them first. */
+  #opening = new Map<string, Promise<LoginState>>();
+  /** Finished logins being written and loaded. */
+  #saving = new Map<string, { session: LoginSession | undefined; run: Promise<LoginState> }>();
+  /**
+   * The owners made for the proxy's own checks, with no client behind them. Kept by id
+   * rather than told by name, so an agent cannot hide itself by choosing a similar one.
+   */
+  #checkOwners = new Set<OwnerId>();
+  #isCheckOwner(ownerId: OwnerId | null): boolean {
+    return ownerId !== null && this.#checkOwners.has(ownerId);
+  }
   /** The last page outside Google's sign-in that each tab was on: where to come back to. */
   #lastAppUrl = new Map<string, string>();
   /** The Google URL each tab was last handed off at, so one sign-in opens one window. */
@@ -203,7 +233,9 @@ export class BrowserPersonasDaemon {
     // The proxy keeps its own view of every target, independent of what any client asks
     // for. Without this a human's pre-existing tabs would be invisible to the registry
     // and the first agent to connect would inherit them.
-    await this.#callUpstream("Target.setDiscoverTargets", { discover: true });
+    // It is also the first thing Chrome is asked, so its deadline covers Chrome starting up,
+    // which on a cold or busy machine takes longer than any later answer should.
+    await this.#callUpstream("Target.setDiscoverTargets", { discover: true }, undefined, 45_000);
 
     // Only the personas in use get a context: the ones live before a relaunch, and the
     // ones connected agents are on. Creating every persona up front loaded fifteen logins
@@ -313,7 +345,68 @@ export class BrowserPersonasDaemon {
    * `plain` opens a Chrome with nothing attached, for sites that sign in through Google.
    */
   async startLogin(persona: string, origin?: string, plain = false, startUrl?: string): Promise<LoginState> {
-    await this.#logins.get(persona)?.close().catch(() => undefined);
+    // One at a time: two starts at once each opened a window, and only the second was watched.
+    while (this.#opening.has(persona)) await this.#opening.get(persona)!.catch(() => undefined);
+    const run = this.#openLogin(persona, origin, plain, startUrl).finally(() => this.#opening.delete(persona));
+    this.#opening.set(persona, run);
+    return run;
+  }
+
+  /**
+   * A login an agent asked a person for. The agent's own tabs on that sign-in go first: in
+   * a visible Chrome the person saw two windows asking the same thing (12/23), and only
+   * the one opened here saves the session.
+   */
+  async requestLogin(
+    persona: string,
+    request: { origin?: string; plain?: boolean; owner?: string } = {},
+  ): Promise<LoginRequestResult> {
+    // Refused before anything is closed, not after.
+    this.#loginAccount(persona, request.origin);
+    const clearedTabs = request.owner ? await this.#clearSignInTabs(request.owner, persona) : [];
+    try {
+      return { ...(await this.startLogin(persona, request.origin, request.plain ?? false)), clearedTabs };
+    } catch (err) {
+      const gone = clearedTabs.filter((t) => t.outcome !== "left").map((t) => t.url.replace(/[?#].*$/, ""));
+      if (gone.length === 0) throw err;
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new Error(`${reason} No sign-in window opened, but your own tabs were already closed for it: ${gone.join(", ")}.`);
+    }
+  }
+
+  /**
+   * Put away one agent's pages that a person could mistake for the sign-in window: those in
+   * this persona's context, on its websites or on a sign-in page. Closed, or sent to
+   * about:blank when Chrome will not close them; one that will do neither is reported.
+   */
+  async #clearSignInTabs(ownerId: OwnerId, persona: string): Promise<ClearedTab[]> {
+    const manifest = loadManifest(this.#personasDir, persona);
+    const allowed = manifest ? allowedOrigins(manifest) : [];
+    const tabs = this.registry
+      .targetsOf(ownerId)
+      .filter((t) => t.type === "page" && this.#personas.personaOfContext(t.browserContextId) === persona)
+      .filter((t) => originAllowed(allowed, t.url) || isSignInPage(t.url));
+    const happens = async (done: () => boolean): Promise<boolean> => {
+      for (const deadline = Date.now() + 2_000; Date.now() < deadline; await sleep(50)) if (done()) return true;
+      return done();
+    };
+    return Promise.all(
+      tabs.map(async ({ targetId, url }): Promise<ClearedTab> => {
+        await this.#callUpstream("Target.closeTarget", { targetId }, undefined, 3_000).catch(() => undefined);
+        // Chrome's word that it is gone, not its answer to the request.
+        if (await happens(() => !this.registry.target(targetId))) return { url, outcome: "closed" };
+        const session = this.registry.sessionsOf(targetId)[0];
+        if (session) {
+          await this.#callUpstream("Page.navigate", { url: "about:blank" }, session, 3_000).catch(() => undefined);
+          if (await happens(() => this.registry.target(targetId)?.url === "about:blank")) return { url, outcome: "blanked" };
+        }
+        return { url, outcome: "left" };
+      }),
+    );
+  }
+
+  /** The website to sign in to, or an error naming what is missing. */
+  #loginAccount(persona: string, origin?: string) {
     const manifest = loadManifest(this.#personasDir, persona);
     const account = origin && manifest ? findAccount(manifest, origin) : manifest?.accounts?.[0];
     if (!account?.origin) {
@@ -323,7 +416,15 @@ export class BrowserPersonasDaemon {
           : `Persona "${persona}" has no website to log in to.`,
       );
     }
+    return { manifest, account };
+  }
 
+  async #openLogin(persona: string, origin: string | undefined, plain: boolean, startUrl?: string): Promise<LoginState> {
+    await this.#logins.get(persona)?.close().catch(() => undefined);
+    // A finished login still being loaded comes first, or finishing this one would be answered
+    // with that one's result.
+    await this.#saving.get(persona)?.run.catch(() => undefined);
+    const { manifest, account } = this.#loginAccount(persona, origin);
     const password = readSecret(this.#personasDir, persona, vaultKey(this.#configDir));
     // A site that signs in through Google gets the plain window from the start; the watched
     // one would only be refused.
@@ -384,66 +485,90 @@ export class BrowserPersonasDaemon {
 
   /**
    * "Is this persona still signed in?" answered by the application, from inside the
-   * persona's own browser context — the only place its cookies exist. Opens a tab on the
-   * probe URL, reads where it landed and what it returned, closes the tab.
+   * persona's own browser context — the only place its cookies exist.
+   *
+   * A sign-in the person has just finished is saved a few seconds after their window
+   * closes. A check in that gap read the old session and said "not signed in" about a
+   * persona that was (agent-gmail, 12/23: checked at 15:29:41, saved at 15:29:46), so a
+   * login being saved is waited for, and one that finishes during the check is checked again.
    */
   async verifyPersona(persona: string): Promise<VerifyResult> {
     const manifest = loadManifest(this.#personasDir, persona);
     const account = (manifest?.accounts ?? []).find((a) => a.probe);
-    if (!account?.probe) return { status: null, url: null, landedAt: null, signedIn: false, reason: "no probe path" };
+    if (!account?.probe) {
+      return { status: null, url: null, landedAt: null, signedIn: false, reason: "no probe path", inconclusive: true, loginOpen: false };
+    }
     const url = new URL(account.probe, account.origin).toString();
-    const ctx = await this.#personas.ensure(persona).catch(() => undefined);
-    const within = <T>(ms: number, work: Promise<T>): Promise<T> =>
-      new Promise<T>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error(`timed out after ${ms / 1000}s`)), ms);
-        work.then(resolve, reject).finally(() => clearTimeout(timer));
-      });
+    await this.#loginSaved(persona);
+    const pending = this.#logins.get(persona);
+    let result = await this.#check(persona, account.origin, url);
+    if (!result.signedIn && pending && (pending.settled || this.#logins.get(persona) !== pending)) {
+      await this.#loginSaved(persona);
+      result = await this.#check(persona, account.origin, url);
+    }
+    const loginOpen = this.#logins.has(persona) || this.#opening.has(persona);
+    if (loginOpen && !result.signedIn) {
+      // In the reason itself, so an agent whose registry predates `loginOpen` reads it too.
+      result.reason =
+        `its sign-in window is still open on this machine, and the session is saved only once that closes ` +
+        `(this check: ${result.reason ?? "unknown"}). Wait for the person to finish. Do not call request_login ` +
+        `again; it would replace the window they are using`;
+    }
+    return { ...result, loginOpen };
+  }
 
-    // The tab opens ON the probe URL, not on about:blank. A fetch from a blank page to the
-    // app is cross-origin and CORS refuses it — which reads as "the probe failed" when the
-    // truth was "we asked from the wrong place". From the app's own origin the fetch is
-    // same-origin and carries the persona's cookies.
-    const created = await this.#callUpstream("Target.createTarget", {
+  /** Wait for a login the person has finished to be saved and loaded. One still open is not waited for. */
+  async #loginSaved(persona: string): Promise<void> {
+    if (!this.#saving.has(persona) && !this.#logins.get(persona)?.settled) return;
+    await within(15_000, this.finishLogin(persona)).catch(() => undefined);
+  }
+
+  /** One look: open a tab on the probe URL, read where it landed and what it returned, close it. */
+  async #check(persona: string, accountOrigin: string, url: string): Promise<Omit<VerifyResult, "loginOpen">> {
+    const origin = normalizeOrigin(accountOrigin);
+    const unknown = (reason: string, landedAt: string | null = null) => ({
+      status: null,
       url,
-      ...(ctx?.browserContextId ? { browserContextId: ctx.browserContextId } : {}),
+      landedAt,
+      signedIn: false,
+      reason,
+      inconclusive: true,
     });
-    const targetId = typeof created["targetId"] === "string" ? (created["targetId"] as string) : null;
-    if (!targetId) return { status: null, url, landedAt: null, signedIn: false, reason: "could not open a tab" };
-    // The proxy's own tab, never an agent's: claim it under a synthetic owner so no
-    // client's list_pages ever shows it, then remove it.
-    this.registry.connectOwner("__verify", persona, this.#now());
-    this.registry.claim(targetId, "__verify", this.#now());
+    // The proxy's own tab, never an agent's: a synthetic owner keeps it out of every
+    // client's list_pages. One owner per check, because an owner carries a persona: shared,
+    // the last check to start put its persona's fence on the others' tabs, and the first to
+    // finish took their ownership away.
+    const owner = `__verify:${randomUUID()}`;
+    this.#checkOwners.add(owner);
+    let targetId: string | null = null;
     try {
+      const ctx = await this.#personas.ensure(persona).catch(() => undefined);
+      this.registry.connectOwner(owner, persona, this.#now());
+      // The tab opens ON the probe URL, not on about:blank. A fetch from a blank page to the
+      // app is cross-origin and CORS refuses it — which reads as "the probe failed" when the
+      // truth was "we asked from the wrong place". From the app's own origin the fetch is
+      // same-origin and carries the persona's cookies. In the background, because the shared
+      // Chrome may be on a person's screen.
+      targetId = await this.#createCheckTab(owner, {
+        url,
+        background: true,
+        ...(ctx?.browserContextId ? { browserContextId: ctx.browserContextId } : {}),
+      });
+      if (!targetId) return unknown("could not open a tab");
       const attached = await this.#callUpstream("Target.attachToTarget", { targetId, flatten: true });
       const sessionId = typeof attached["sessionId"] === "string" ? (attached["sessionId"] as string) : null;
-      if (!sessionId) return { status: null, url, landedAt: null, signedIn: false, reason: "could not attach to the tab" };
-      // Let the navigation (and any redirect to a login page) land first. A signed-out app
-      // often bounces through its identity provider with a script, not an HTTP redirect,
-      // so the page is given a moment to settle after `load` before it is read.
-      await within(
-        15_000,
-        this.#callUpstream(
-          "Runtime.evaluate",
-          {
-            expression:
-              "new Promise(r => { const done = () => setTimeout(r, 750); " +
-              "document.readyState === 'complete' ? done() : addEventListener('load', done, { once: true }); })",
-            awaitPromise: true,
-          },
-          sessionId,
-        ),
-      ).catch(() => undefined);
+      if (!sessionId) return unknown("could not attach to the tab");
+
       // Where the tab ended up decides first: on another origin — the identity provider —
       // the persona is signed out, whatever that page returns. On the app's own origin the
       // probe is fetched again from there, same-origin, and the app's answer is the verdict.
-      const result = await within(
-        15_000,
-        this.#callUpstream(
+      const read = async () => {
+        const result = await this.#callUpstream(
           "Runtime.evaluate",
           {
             expression: `(async () => {
               const landedAt = location.href;
-              if (location.origin !== ${JSON.stringify(account.origin)}) return { landedAt, status: null };
+              if (location.origin !== ${JSON.stringify(origin)}) return { landedAt, status: null };
               if (location.pathname.startsWith("/login")) return { landedAt, status: 401 };
               try {
                 const r = await fetch(${JSON.stringify(url)}, { credentials: "include", redirect: "follow" });
@@ -455,27 +580,95 @@ export class BrowserPersonasDaemon {
             returnByValue: true,
           },
           sessionId,
-        ),
-      );
-      const value = (result["result"] as { value?: { landedAt?: string; status?: number | null; error?: string } } | undefined)?.value;
+        );
+        return (result["result"] as { value?: { landedAt?: string; status?: number | null; error?: string } } | undefined)?.value;
+      };
+      if (!(await this.#pageSettled(sessionId, 15_000))) return unknown("the page did not start loading within 15s");
+      // A page that moves on while it is being read takes the answer with it; read the next one.
+      const value = await read().catch(async () => {
+        await this.#pageSettled(sessionId, 5_000);
+        return read();
+      });
+
       const landedAt = typeof value?.landedAt === "string" ? value.landedAt : null;
       const status = typeof value?.status === "number" ? value.status : null;
-      const signedIn = status !== null && status >= 200 && status < 300;
-      const reason = signedIn
-        ? null
-        : landedAt && normalizeOrigin(landedAt) !== normalizeOrigin(account.origin)
-          ? `the tab was sent to ${normalizeOrigin(landedAt)}`
-          : status !== null
-            ? `the app answered ${status}`
-            : (value?.error ?? "the probe could not be read");
-      return { status, url, landedAt, signedIn, reason };
+      if (status !== null) {
+        const signedIn = status >= 200 && status < 300;
+        return { status, url, landedAt, signedIn, reason: signedIn ? null : `the app answered ${status}`, inconclusive: false };
+      }
+      if (!landedAt || !/^https?:/.test(landedAt)) return unknown("the page did not load", landedAt);
+      if (normalizeOrigin(landedAt) !== origin) {
+        return { status, url, landedAt, signedIn: false, reason: `the tab was sent to ${normalizeOrigin(landedAt)}`, inconclusive: false };
+      }
+      return unknown(value?.error ?? "the probe could not be read", landedAt);
     } catch (err) {
-      return { status: null, url, landedAt: null, signedIn: false, reason: err instanceof Error ? err.message : String(err) };
+      return unknown(err instanceof Error ? err.message : String(err));
     } finally {
-      await this.#callUpstream("Target.closeTarget", { targetId }).catch(() => undefined);
-      this.registry.removeTarget(targetId);
-      this.registry.forgetOwner("__verify");
+      if (targetId) {
+        await this.#callUpstream("Target.closeTarget", { targetId }).catch(() => undefined);
+        this.registry.removeTarget(targetId);
+      }
+      this.registry.forgetOwner(owner);
+      this.#checkOwners.delete(owner);
     }
+  }
+
+  /** Create a check's tab in its own turn, so no agent creating one at that moment is given it. */
+  async #createCheckTab(owner: OwnerId, params: Record<string, unknown>): Promise<string | null> {
+    let gaveUp = false;
+    const created = new Promise<Record<string, unknown>>((resolve, reject) => {
+      this.#startCreate(owner, () => {
+        if (gaveUp) return this.#endCreate();
+        // Shorter than the create window's own limit, so it is this turn that is ended here.
+        this.#callUpstream("Target.createTarget", params, undefined, 9_000)
+          .then(resolve, reject)
+          .finally(() => this.#endCreate());
+      });
+    });
+    const result = await within(20_000, created).catch((err: unknown) => {
+      gaveUp = true;
+      // Chrome may still answer; nobody else would ever close that tab.
+      void created
+        .then((late) => this.#callUpstream("Target.closeTarget", { targetId: late["targetId"] }))
+        .catch(() => undefined);
+      throw err;
+    });
+    const targetId = typeof result["targetId"] === "string" ? (result["targetId"] as string) : null;
+    if (targetId) {
+      this.registry.claim(targetId, owner, this.#now());
+      for (const held of this.registry.releaseHeld(targetId)) this.#deliver(owner, held);
+    }
+    return targetId;
+  }
+
+  /**
+   * Wait until a tab has left the blank page it starts from, loaded, and stayed put.
+   *
+   * A new tab is a finished about:blank until the site's first byte arrives. Waiting for
+   * "the document is complete" was therefore over at once, and any site slower than the
+   * pause after it was read as about:blank and called signed out. A signed-out app often
+   * leaves for its identity provider by script, so an address counts once it has held for a
+   * moment. False when nothing loaded in time.
+   */
+  async #pageSettled(sessionId: string, timeoutMs: number): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    let held: string | null = null;
+    let started = false;
+    while (Date.now() < deadline) {
+      const result = await this.#callUpstream(
+        "Runtime.evaluate",
+        { expression: "({ href: location.href, ready: document.readyState })", returnByValue: true },
+        sessionId,
+        5_000,
+      ).catch(() => null);
+      const at = (result?.["result"] as { value?: { href: string; ready: string } } | undefined)?.value;
+      if (at && !at.href.startsWith("about:")) started = true;
+      const loaded = at && at.ready === "complete" && !at.href.startsWith("about:") ? at.href : null;
+      if (loaded && loaded === held) return true;
+      held = loaded;
+      await sleep(loaded ? 750 : 100);
+    }
+    return started;
   }
 
   /**
@@ -513,7 +706,7 @@ export class BrowserPersonasDaemon {
     const sharedWith = this.registry
       .holdersOf(persona)
       .map((o) => o.id)
-      .filter((id) => id !== ownerId && id !== "__verify");
+      .filter((id) => id !== ownerId && !this.#isCheckOwner(id));
     return { ok: true, persona, previous, sharedWith };
   }
 
@@ -529,12 +722,25 @@ export class BrowserPersonasDaemon {
     return (await this.#logins.get(persona)?.autofill()) ?? false;
   }
 
-  async finishLogin(persona: string): Promise<LoginState> {
+  /** Save a login and load it. A second caller while that runs waits for the same one. */
+  finishLogin(persona: string): Promise<LoginState> {
+    const session = this.#logins.get(persona);
+    const saving = this.#saving.get(persona);
+    // Only the same login's save: a newer window for this persona has its own to do.
+    if (saving && (!session || saving.session === session)) return saving.run;
+    const run = this.#finishLogin(persona).finally(() => {
+      if (this.#saving.get(persona)?.run === run) this.#saving.delete(persona);
+    });
+    this.#saving.set(persona, { session, run });
+    return run;
+  }
+
+  async #finishLogin(persona: string): Promise<LoginState> {
     const session = this.#logins.get(persona);
     if (!session) throw new Error(`No login in progress for "${persona}".`);
     await session.finish();
     const state = await session.state();
-    this.#logins.delete(persona);
+    if (this.#logins.get(persona) === session) this.#logins.delete(persona);
     // The daemon's own context picks up the new jar without a restart.
     await this.#personas.ensure(persona).catch(() => undefined);
     await this.#personas.restore(persona).catch(() => undefined);
@@ -826,7 +1032,8 @@ export class BrowserPersonasDaemon {
     // sign-in cannot even start here. Answer the tab with what to do instead, and open a
     // window Google will accept for the person at the keyboard; that window is unfenced,
     // and the Google origin it passes through is learned for next time.
-    if (isNavigation && persona && (isGoogleSignInPage(url) || (!verdict.allowed && isGoogleAccountsUrl(url)))) {
+    // Never for a check: nobody asked for a window, and landing on Google is its answer.
+    if (isNavigation && persona && !this.#isCheckOwner(ownerId) && (isGoogleSignInPage(url) || (!verdict.allowed && isGoogleAccountsUrl(url)))) {
       const targetId = this.registry.targetOfSession(sessionId);
       if (targetId) this.#handedOff.set(targetId, url);
       void this.#handOffGoogle(persona, targetId).then((handOff) => {
@@ -879,7 +1086,7 @@ export class BrowserPersonasDaemon {
    * the agent was rather than on the persona's first site.
    */
   async #handOffGoogle(persona: string, targetId: string | null): Promise<HandOff> {
-    if (this.#logins.has(persona)) return { kind: "running" };
+    if (this.#logins.has(persona) || this.#opening.has(persona)) return { kind: "running" };
     const manifest = this.#personas.manifest(persona);
     const from = targetId ? this.#lastAppUrl.get(targetId) : undefined;
     const account =
@@ -901,7 +1108,7 @@ export class BrowserPersonasDaemon {
    * and the interceptor answers that one.
    */
   #noticePageUrl(targetId: string, url: string, ownerId: OwnerId | null): void {
-    if (!/^https?:/.test(url)) return;
+    if (!/^https?:/.test(url) || this.#isCheckOwner(ownerId)) return;
     if (!isGoogleSignInPage(url)) {
       if (new URL(url).hostname !== "accounts.google.com") this.#lastAppUrl.set(targetId, url);
       this.#handedOff.delete(targetId);
@@ -949,7 +1156,9 @@ export class BrowserPersonasDaemon {
           method === "Target.targetCreated" &&
           record.ownerId === null &&
           this.#creatingOwner !== null &&
-          (type === "tab" || type === "page")
+          // A check knows its page by the id Chrome answers with, so it takes only the wrapper:
+          // a page a person opens at that moment must not get the check's fence.
+          (type === "tab" || (type === "page" && !this.#isCheckOwner(this.#creatingOwner)))
         ) {
           this.registry.claim(targetId, this.#creatingOwner, now);
           for (const held of this.registry.releaseHeld(targetId)) {
@@ -1050,6 +1259,11 @@ export class BrowserPersonasDaemon {
         this.#personas.needsInterception(persona)
       ) {
         this.#beginInterception(sessionId);
+      }
+      // An agent's client resumes a tab that starts paused. A check has no client, and its
+      // tab would stay on about:blank.
+      if (this.#isCheckOwner(ownerId) && params["waitingForDebugger"] === true && typeof sessionId === "string") {
+        this.#sendUpstreamOnSession("Runtime.runIfWaitingForDebugger", sessionId);
       }
     }
     for (const client of this.#clients.values()) {
@@ -1348,7 +1562,8 @@ export class BrowserPersonasDaemon {
       vaultKey: () => vaultKey(this.#configDir),
       status: () => this.status(),
       loginStates: () => this.loginStates(),
-      startLogin: (persona: string, origin?: string, plain?: boolean) => this.startLogin(persona, origin, plain),
+      requestLogin: (persona: string, request: { origin?: string; plain?: boolean; owner?: string }) =>
+        this.requestLogin(persona, request),
       finishLogin: (persona: string) => this.finishLogin(persona),
       cancelLogin: (persona: string) => this.cancelLogin(persona),
       autofillLogin: (persona: string) => this.autofillLogin(persona),
@@ -1371,7 +1586,7 @@ export class BrowserPersonasDaemon {
       ...this.#personas.names(),
       ...this.registry.owners().map((o) => o.persona),
     ]);
-    const visibleOwners = this.registry.owners().filter((o) => o.id !== "__verify");
+    const visibleOwners = this.registry.owners().filter((o) => !this.#isCheckOwner(o.id));
     return {
       port: this.port,
       headless: this.#headless,
@@ -1393,7 +1608,7 @@ export class BrowserPersonasDaemon {
             probe: a.probe,
           })),
           leaseHolder: this.#personas.leaseHolder(name),
-          holders: this.registry.holdersOf(name).filter((o) => o.id !== "__verify").map((o) => ({
+          holders: this.registry.holdersOf(name).filter((o) => !this.#isCheckOwner(o.id)).map((o) => ({
             owner: o.id,
             tabs: this.registry.pageCount(o.id),
             since: new Date(o.connectedAt).toISOString(),

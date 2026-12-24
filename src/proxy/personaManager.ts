@@ -81,6 +81,8 @@ export class PersonaManager {
   #configDir: string;
   #upstream: Upstream;
   #contexts = new Map<string, PersonaContext>();
+  /** Contexts being made, so two callers at once share one instead of making two. */
+  #creating = new Map<string, Promise<PersonaContext>>();
   #leases = new Map<string, OwnerId>();
   #key: Buffer | null = null;
 
@@ -103,6 +105,7 @@ export class PersonaManager {
   resetContexts(): string[] {
     const names = [...this.#contexts.keys()];
     this.#contexts.clear();
+    this.#creating.clear();
     return names;
   }
 
@@ -146,6 +149,14 @@ export class PersonaManager {
     return this.#contexts.get(name);
   }
 
+  /** Which persona a tab's browser context belongs to. Chrome's own context is the default's. */
+  personaOfContext(browserContextId: string | undefined): string {
+    for (const ctx of this.#contexts.values()) {
+      if (ctx.browserContextId && ctx.browserContextId === browserContextId) return ctx.name;
+    }
+    return DEFAULT_PERSONA;
+  }
+
   /** True when this persona restricts anything, and therefore needs request interception. */
   needsInterception(name: string): boolean {
     return hasPolicy(this.manifest(name));
@@ -185,7 +196,16 @@ export class PersonaManager {
       await this.syncJar(name).catch(() => false);
       return existing;
     }
+    const creating = this.#creating.get(name);
+    if (creating) return creating;
+    const run = this.#create(name).finally(() => {
+      if (this.#creating.get(name) === run) this.#creating.delete(name);
+    });
+    this.#creating.set(name, run);
+    return run;
+  }
 
+  async #create(name: string): Promise<PersonaContext> {
     const manifest = loadManifest(this.#personasDir, name);
 
     if (name === DEFAULT_PERSONA) {

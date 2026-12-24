@@ -95,7 +95,7 @@ function startApp(): Promise<{ srv: Server; origin: string; logins: () => number
 }
 
 /** One sub-agent: a real chrome-devtools-mcp, launched the way `init` wires it up. */
-type SubAgent = { name: string; mcp: McpClient; page?: number };
+type SubAgent = { name: string; mcp: McpClient; pageArg: (pageId: number) => { pageId?: number }; page?: number };
 
 describe("several sub-agents sharing one signed-in persona", () => {
   let harness: PersonaHarness;
@@ -116,8 +116,13 @@ describe("several sub-agents sharing one signed-in persona", () => {
       ["exec", "--port", String(harness.daemon.port), "--owner", name, "--persona", "shared"],
       { entry: CLI },
     );
-    const agent = { name, mcp };
+    const agent: SubAgent = { name, mcp, pageArg: () => ({}) };
     agents.push(agent);
+    // chrome-devtools-mcp 1.7 takes no pageId on these tools and acts on the selected page,
+    // which is the only one each agent here has.
+    const { tools } = (await mcp.request("tools/list", {})) as { tools: { name: string; inputSchema: { properties?: object } }[] };
+    const takesPageId = "pageId" in (tools.find((t) => t.name === "evaluate_script")?.inputSchema.properties ?? {});
+    agent.pageArg = (pageId) => (takesPageId ? { pageId } : {});
     return agent;
   }
 
@@ -129,7 +134,7 @@ describe("several sub-agents sharing one signed-in persona", () => {
   async function open(agent: SubAgent, path: string): Promise<number> {
     const url = `${app.origin}${path}`;
     if (agent.page !== undefined) {
-      const text = await agent.mcp.callTool("navigate_page", { pageId: agent.page, type: "url", url }).catch((e: Error) => e.message);
+      const text = await agent.mcp.callTool("navigate_page", { ...agent.pageArg(agent.page), type: "url", url }).catch((e: Error) => e.message);
       if (!/error|no page|not found|closed|restarted/i.test(text)) return agent.page;
     }
     const text = await agent.mcp.callTool("new_page", { url });
@@ -143,7 +148,7 @@ describe("several sub-agents sharing one signed-in persona", () => {
   async function title(agent: SubAgent, pageId: number, settleFor = /./): Promise<string> {
     const deadline = Date.now() + 10_000;
     for (;;) {
-      const text = await agent.mcp.callTool("evaluate_script", { pageId, function: "() => document.title" });
+      const text = await agent.mcp.callTool("evaluate_script", { ...agent.pageArg(pageId), function: "() => document.title" });
       const value = /"([^"]*)"/.exec(text)?.[1] ?? text;
       if (settleFor.test(value) || Date.now() > deadline) return value;
       await new Promise((r) => setTimeout(r, 200));

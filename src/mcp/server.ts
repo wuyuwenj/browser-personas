@@ -19,8 +19,7 @@ import {
   verifyPersona,
   type RegistryDeps,
 } from "./registryTools.js";
-import type { LoginState } from "../personas/loginSession.js";
-import type { VerifyResult } from "../proxy/server.js";
+import type { LoginRequestResult, VerifyResult } from "../proxy/server.js";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DaemonStatus } from "../proxy/status.js";
@@ -52,7 +51,9 @@ const REGISTRY_TOOLS = [
     description:
       "Check whether a persona is still signed in: the daemon opens its probe page in the " +
       "persona's own browser context and reports where the tab landed and what the app " +
-      "answered. Use it when a page unexpectedly shows a login screen, or after a login.",
+      "answered. Use it when a page unexpectedly shows a login screen, or after a login. It never " +
+      "opens a sign-in window. If you looked in a tab of your own instead, close that tab before asking " +
+      "a person to sign in: the request_login window is the only one that saves the login.",
     inputSchema: {
       type: "object",
       properties: { name: { type: "string", description: "Persona name" } },
@@ -147,7 +148,11 @@ const REGISTRY_TOOLS = [
   {
     name: "request_login",
     description:
-      "Ask the person at this machine to sign a persona in: a visible Chrome window opens on the " +
+      "Close your own check tab before asking a person to sign in: the window this opens is the only one " +
+      "that saves the login, and a sign-in typed into your tab is lost. Your own tabs on the persona's " +
+      "websites or on a sign-in page are closed for you, and the reply names them; other agents' tabs are " +
+      "left alone. " +
+      "Asks the person at this machine to sign a persona in: a visible Chrome window opens on the " +
       "persona's website, the session is saved as soon as the app accepts it, and the reply " +
       "carries the console link for them to watch or finish by hand. Call verify_persona afterwards. " +
       "Google sign-ins are handled for you: Google refuses any automated window, so a site that signs in " +
@@ -193,13 +198,13 @@ function consoleToken(configDir: string): string | null {
 async function daemonFetch(
   options: RegistryOptions,
   path: string,
-  init: { method?: string; body?: unknown } = {},
+  init: { method?: string; body?: unknown; timeoutMs?: number } = {},
 ): Promise<Response | null> {
   const token = consoleToken(options.configDir);
   try {
     return await fetch(`${options.daemonUrl}${path}`, {
       method: init.method ?? "GET",
-      signal: AbortSignal.timeout(20_000),
+      signal: AbortSignal.timeout(init.timeoutMs ?? 20_000),
       headers: {
         ...(token ? { "x-console-token": token } : {}),
         ...(init.body !== undefined ? { "content-type": "application/json", origin: options.daemonUrl } : {}),
@@ -235,6 +240,9 @@ export async function startRegistry(options: RegistryOptions): Promise<void> {
       const res = await daemonFetch(options, `/api/personas/${encodeURIComponent(persona)}/verify`, {
         method: "POST",
         body: {},
+        // It may wait for a login to be saved and for a slow page; giving up sooner reads
+        // as "the daemon is not running".
+        timeoutMs: 60_000,
       });
       if (!res?.ok) return null;
       return (await res.json()) as VerifyResult;
@@ -242,10 +250,14 @@ export async function startRegistry(options: RegistryOptions): Promise<void> {
     startLogin: async (persona, origin, plain) => {
       const res = await daemonFetch(options, `/api/personas/${encodeURIComponent(persona)}/login`, {
         method: "POST",
-        body: { ...(origin ? { origin } : {}), ...(plain ? { plain: true } : {}) },
+        // The owner is what lets the daemon tell this agent's tabs from everyone else's.
+        body: { owner: options.owner, ...(origin ? { origin } : {}), ...(plain ? { plain: true } : {}) },
+        // Closing tabs, filling the profile and starting Chrome all come before the reply, and
+        // giving up early would call a daemon down that is about to open the window.
+        timeoutMs: 60_000,
       });
       if (!res) return null;
-      const json = (await res.json()) as LoginState & { error?: string };
+      const json = (await res.json()) as LoginRequestResult & { error?: string };
       if (!res.ok) throw new Error(json.error ?? `Could not start a login (${res.status}).`);
       return json;
     },

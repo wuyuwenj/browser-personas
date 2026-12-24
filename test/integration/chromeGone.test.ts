@@ -1,7 +1,8 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { removeProfile } from "../../src/chrome/launch.js";
 import WebSocket from "ws";
 import { BrowserPersonasDaemon } from "../../src/proxy/server.js";
 
@@ -32,7 +33,7 @@ describe("the daemon's Chrome goes away", () => {
 
   afterEach(async () => {
     await daemon.stop();
-    rmSync(profile, { recursive: true, force: true });
+    await removeProfile(profile);
     lost.length = 0;
   });
 

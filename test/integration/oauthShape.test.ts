@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { removeProfile } from "../../src/chrome/launch.js";
 import { createServer, type Server } from "node:http";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import puppeteer from "puppeteer-core";
@@ -53,7 +54,7 @@ describe("a login that keeps its token in web storage", () => {
   afterEach(async () => {
     await daemon?.stop();
     await new Promise<void>((resolve) => app.close(() => resolve()));
-    rmSync(root, { recursive: true, force: true });
+    await removeProfile(root);
   });
 
   const ws = (owner: string): string =>

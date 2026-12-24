@@ -13,8 +13,7 @@ import {
   upsertAccount,
   type PersonaManifest,
 } from "../personas/manifest.js";
-import type { LoginState } from "../personas/loginSession.js";
-import type { VerifyResult } from "../proxy/server.js";
+import type { ClearedTab, LoginRequestResult, VerifyResult } from "../proxy/server.js";
 import type { DaemonStatus, PersonaStatus } from "../proxy/status.js";
 
 /**
@@ -40,8 +39,11 @@ export type RegistryDeps = {
   owner: string;
   /** Asks the daemon, which answers from inside the persona's own browser context. */
   verify?: (persona: string) => Promise<VerifyResult | null>;
-  /** Opens a sign-in window for the persona on this machine; null when the daemon is down. */
-  startLogin?: (persona: string, origin?: string, plain?: boolean) => Promise<LoginState | null>;
+  /**
+   * Puts away the caller's own tabs on that sign-in, then opens a sign-in window for the
+   * persona on this machine; null when the daemon is down.
+   */
+  startLogin?: (persona: string, origin?: string, plain?: boolean) => Promise<LoginRequestResult | null>;
   /** The console link, token included, for the human to finish or watch a login. */
   consoleUrl?: () => string | null;
 };
@@ -122,6 +124,18 @@ export async function verifyPersona(deps: RegistryDeps, name: string): Promise<T
   if (!result) return text("The browser-personas daemon is not running. Start it with: browser-personas start", true);
   if (result.signedIn) {
     return text(`Persona "${name}" IS signed in: ${result.url} answered ${result.status}.`);
+  }
+  if (result.loginOpen) {
+    return text(
+      `Persona "${name}" is not signed in yet: ${result.reason ?? "its sign-in window is still open"}. ` +
+        `Then call verify_persona("${name}") again.`,
+    );
+  }
+  if (result.inconclusive) {
+    return text(
+      `Could not tell whether persona "${name}" is signed in: ${result.reason ?? "unknown"} (${result.url ?? account.origin}). ` +
+        `That is not a sign-out. Call verify_persona("${name}") again, or open the page yourself, before asking a person to sign in.`,
+    );
   }
   const where = result.landedAt && normalizeOrigin(result.landedAt) !== normalizeOrigin(account.origin)
     ? ` The tab opened on ${result.url} and was sent to ${result.landedAt}.`
@@ -336,7 +350,7 @@ export async function requestLogin(deps: RegistryDeps, name: string, origin?: st
   if (!deps.startLogin) return text("Cannot open a sign-in window from here.", true);
   const account = origin ? findAccount(manifest, origin) : manifest.accounts?.[0];
   if (!account) return text(`"${name}" has no website${origin ? ` at ${origin}` : ""} to sign in to.`, true);
-  let state: LoginState | null;
+  let state: LoginRequestResult | null;
   try {
     state = await deps.startLogin(name, account.origin, plain);
   } catch (err) {
@@ -344,9 +358,10 @@ export async function requestLogin(deps: RegistryDeps, name: string, origin?: st
   }
   if (!state) return text("The browser-personas daemon is not running. Start it with: browser-personas start", true);
   const console = deps.consoleUrl?.();
+  const tabs = describeClearedTabs(state.clearedTabs ?? []);
   if (plain) {
     return text(
-      `A plain sign-in window for "${name}" is open on this machine at ${account.origin}: a Chrome with ` +
+      `${tabs}A plain sign-in window for "${name}" is open on this machine at ${account.origin}: a Chrome with ` +
         `nothing attached, which is the only kind Google will sign in to. Ask the person at the keyboard ` +
         `to sign in there. It closes by itself once they reach ` +
         (account.probe ? `${account.probe}` : `the site again`) +
@@ -356,7 +371,7 @@ export async function requestLogin(deps: RegistryDeps, name: string, origin?: st
     );
   }
   return text(
-    `A sign-in window for "${name}" is open on this machine at ${account.origin}. Ask the person at the ` +
+    `${tabs}A sign-in window for "${name}" is open on this machine at ${account.origin}. Ask the person at the ` +
       `keyboard to sign in there. If the sign-in goes through Google, the window is swapped for a plain ` +
       `one by itself, since Google refuses automated windows. The session saves itself once the app accepts it` +
       (account.probe ? ` (${account.probe} answers 2xx)` : "") +
@@ -364,6 +379,21 @@ export async function requestLogin(deps: RegistryDeps, name: string, origin?: st
       (console ? ` Progress and a Finish button: ${console}` : "") +
       `\nThen call verify_persona("${name}").`,
   );
+}
+
+/** What happened to the caller's own tabs, first in the reply so none goes missing unexplained. */
+function describeClearedTabs(tabs: ClearedTab[]): string {
+  // The address without its query: a sign-in URL's is long, and can hold one-time codes.
+  const list = (outcome: ClearedTab["outcome"]) =>
+    tabs.filter((t) => t.outcome === outcome).map((t) => t.url.replace(/[?#].*$/, ""));
+  const closed = list("closed");
+  const blanked = list("blanked");
+  const left = list("left");
+  return [
+    closed.length ? `Closed your own tab${closed.length > 1 ? "s" : ""} first, so the person sees one sign-in window: ${closed.join(", ")}.\n` : "",
+    blanked.length ? `Chrome would not close ${blanked.join(", ")}, so your tab there was sent to about:blank.\n` : "",
+    left.length ? `CLOSE THIS YOURSELF NOW: your tab on ${left.join(", ")} could not be closed, and the person may sign in there by mistake, which saves nothing.\n` : "",
+  ].join("");
 }
 
 export async function removePersona(deps: RegistryDeps, name: string): Promise<ToolText> {

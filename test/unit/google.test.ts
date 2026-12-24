@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { googleSignInPage, isGoogleSignInPage, signsInThroughGoogle } from "../../src/personas/google.js";
+import { googleSignInPage, isGoogleSignInPage, isSignInPage, signsInThroughGoogle } from "../../src/personas/google.js";
 
 describe("spotting a Google sign-in that an automated browser cannot finish", () => {
   it("catches the address, password, second-factor and refusal pages", () => {
@@ -26,6 +26,17 @@ describe("spotting a Google sign-in that an automated browser cannot finish", ()
       "not a url",
     ]) {
       expect(isGoogleSignInPage(url), url).toBe(false);
+    }
+  });
+});
+
+describe("spotting any sign-in page by its address", () => {
+  it("knows the usual ones, and leaves ordinary pages alone", () => {
+    for (const url of ["https://vercel.com/login?next=x", "https://a.test/auth/sign-in", "https://b.test/oauth2/v1/authorize", "https://accounts.google.com/v3/signin/confirmidentifier"]) {
+      expect(isSignInPage(url), url).toBe(true);
+    }
+    for (const url of ["https://a.test/", "https://a.test/blog/login-tips", "https://docs.test/oauth/guide", "about:blank", "data:text/html,/login"]) {
+      expect(isSignInPage(url), url).toBe(false);
     }
   });
 });

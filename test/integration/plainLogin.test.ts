@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createServer, type Server } from "node:http";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { launchChrome, type LaunchedChrome } from "../../src/chrome/launch.js";
+import { launchChrome, removeProfile, type LaunchedChrome } from "../../src/chrome/launch.js";
 import { CdpClient } from "../../src/cdp/client.js";
 import { LoginSession, seedProfile } from "../../src/personas/loginSession.js";
 import { jarPath, loadManifest, saveManifest } from "../../src/personas/manifest.js";
@@ -23,12 +23,15 @@ describe("a plain login", () => {
   let profile: string;
   let app: Server;
   let origin: string;
+  /** How long the home page takes to answer. */
+  let slowMs = 0;
   let chrome: LaunchedChrome | null = null;
 
   beforeEach(async () => {
     root = mkdtempSync(join(tmpdir(), "bp-plain-"));
     profile = mkdtempSync(join(tmpdir(), "bp-plain-profile-"));
-    app = createServer((req, res) => {
+    slowMs = 0;
+    app = createServer(async (req, res) => {
       if (req.url === "/blank") {
         res.writeHead(200, { "content-type": "text/html" });
         res.end("<!doctype html><title>blank</title>");
@@ -39,6 +42,7 @@ describe("a plain login", () => {
         res.end("{}");
         return;
       }
+      if (slowMs > 0) await new Promise((r) => setTimeout(r, slowMs));
       res.writeHead(200, {
         "content-type": "text/html",
         // One session cookie and one persistent: the session one is the interesting case,
@@ -55,8 +59,8 @@ describe("a plain login", () => {
     chrome?.kill();
     await chrome?.exited();
     app.close();
-    rmSync(root, { recursive: true, force: true });
-    rmSync(profile, { recursive: true, force: true });
+    await removeProfile(root);
+    await removeProfile(profile);
   });
 
   it("reads the session once the window has been quit, and keeps the jar's other sites", async () => {
@@ -120,7 +124,8 @@ describe("a plain login", () => {
     expect(manifest?.auth_origins ?? []).toEqual([]);
   }, 60_000);
 
-  it("opens the window already signed in to the jar's sites, session cookies and storage too", async () => {
+  it.each([0, 800])("opens the window already signed in to the jar's sites, session cookies and storage too (site takes %i ms)", async (ms) => {
+    slowMs = ms;
     await seedProfile(
       profile,
       [
@@ -144,12 +149,19 @@ describe("a plain login", () => {
       if (!page) await new Promise((r) => setTimeout(r, 250));
     }
     const attached = await cdp.send("Target.attachToTarget", { targetId: page!.targetId, flatten: true });
-    const read = await cdp.send(
-      "Runtime.evaluate",
-      { expression: 'localStorage.getItem("token")', returnByValue: true },
-      attached["sessionId"] as string,
-    );
-    expect((read["result"] as { value: unknown }).value).toBe("t0");
+    // Chrome lists the tab under its address before the page is there; reading storage from
+    // the blank document it still holds throws, which comes back as no value at all.
+    let token: unknown;
+    for (let i = 0; i < 40 && token === undefined; i++) {
+      const read = await cdp.send(
+        "Runtime.evaluate",
+        { expression: 'localStorage.getItem("token")', returnByValue: true },
+        attached["sessionId"] as string,
+      );
+      token = (read["result"] as { value?: unknown }).value;
+      if (token === undefined) await new Promise((r) => setTimeout(r, 100));
+    }
+    expect(token).toBe("t0");
   }, 60_000);
 
   it("quits the window by itself once the person reaches the signed-in page, and saves", async () => {

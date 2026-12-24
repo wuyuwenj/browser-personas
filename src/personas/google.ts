@@ -36,6 +36,17 @@ export function isGoogleAccountsUrl(url: string): boolean {
   }
 }
 
+/** A page, on any site, whose address says it is there to sign someone in. */
+export function isSignInPage(url: string): boolean {
+  if (isGoogleAccountsUrl(url)) return true;
+  try {
+    const { protocol, pathname } = new URL(url);
+    return /^https?:$/.test(protocol) && /\/(log-?in|sign-?in|sso|authorize)(\/|$)/i.test(pathname);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * True when a persona's sign-in for `origin` goes through Google, so the watched login
  * window would be refused and a plain one should open from the start: the site is Google's
